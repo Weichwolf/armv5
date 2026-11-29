@@ -21,14 +21,13 @@ Install Clang/LLVM 19 development packages, CMake and Ninja. Production builds a
 tests are offline and require no manuals or manufacturer program bytes.
 
 ```sh
-cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++-19 \
-  -DCMAKE_C_COMPILER=clang-19 -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-ctest --test-dir build --output-on-failure --no-tests=error
-clang-format-19 --dry-run --Werror include/armv5/*.hpp src/*.cpp src/*.hpp \
-  test/support/*.hpp test/isa/*.cpp test/core/*.cpp test/core/*.hpp test/bench/*.cpp test/bench/*.hpp
-clang-tidy-19 -p build src/*.cpp test/core/*.cpp test/isa/*.cpp test/bench/*.cpp
-cmake --install build --prefix /your/prefix
+cmake --preset release
+cmake --build --preset release
+ctest --preset release
+find include src test -type f \( -name '*.cpp' -o -name '*.hpp' \) \
+  -exec clang-format-19 --dry-run --Werror {} +
+find src test -type f -name '*.cpp' -exec clang-tidy-19 -p build/release {} +
+cmake --install build/release --prefix /your/prefix
 ```
 
 Consumers use `find_package(armv5 CONFIG REQUIRED)` and link `armv5::core`.

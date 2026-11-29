@@ -4,7 +4,7 @@
 #include "armv5/memory.hpp"
 #include "escape.hpp"
 #include "identity.hpp"
-#include "image.hpp"
+#include "jit/image.hpp"
 #include "mmu.hpp"
 #include "runtime.hpp"
 #include "system.hpp"
