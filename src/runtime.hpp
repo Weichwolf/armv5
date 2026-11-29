@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
-#include "image.hpp"
+#include "jit/image.hpp"
 
 #include <array>
 #include <cstddef>

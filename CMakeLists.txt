@@ -10,8 +10,25 @@ endif()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_library(armv5 STATIC src/core.cpp src/decode.cpp src/image.cpp src/native.cpp
-  src/lower.cpp src/alu.cpp src/memory.cpp src/dsp.cpp src/thumb.cpp src/flow.cpp src/loops.cpp src/system.cpp src/system.hpp src/mmu.cpp src/mmu.hpp src/view.cpp src/view.hpp src/escape.cpp src/escape.hpp)
+set(armv5_sources
+  src/core.cpp
+  src/escape.cpp src/escape.hpp
+  src/mmu.cpp src/mmu.hpp
+  src/runtime.hpp src/system.hpp
+  src/view.cpp src/view.hpp
+  src/jit/alu.cpp
+  src/jit/decode.cpp src/jit/decode.hpp
+  src/jit/dsp.cpp
+  src/jit/flow.cpp
+  src/jit/image.cpp src/jit/image.hpp
+  src/jit/loops.cpp
+  src/jit/lower.cpp src/jit/lower.hpp
+  src/jit/memory.cpp
+  src/jit/native.cpp
+  src/jit/system.cpp
+  src/jit/thumb.cpp
+)
+add_library(armv5 STATIC ${armv5_sources})
 target_include_directories(armv5 SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_link_libraries(armv5 PRIVATE LLVM)
 add_library(armv5::core ALIAS armv5)
@@ -19,15 +36,14 @@ target_compile_features(armv5 PUBLIC cxx_std_23)
 target_include_directories(armv5 PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
-target_include_directories(armv5 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_include_directories(armv5 PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_options(armv5 PRIVATE -Wall -Wextra -Wpedantic -Werror)
 set_target_properties(armv5 PROPERTIES CXX_EXTENSIONS OFF EXPORT_NAME core)
 # An edit to any preparation input invalidates cached compiler identities,
 # including uncommitted source changes. No Git invocation is needed to build.
-set(ARMV5_PREPARATION_INPUTS CMakeLists.txt include/armv5/core.hpp
-  include/armv5/memory.hpp src/core.cpp src/decode.cpp src/decode.hpp src/identity.hpp.in src/image.cpp
-  src/image.hpp src/native.cpp src/runtime.hpp src/lower.cpp src/lower.hpp
-  src/alu.cpp src/memory.cpp src/dsp.cpp src/thumb.cpp src/flow.cpp src/loops.cpp src/system.cpp src/system.hpp src/mmu.cpp src/mmu.hpp src/view.cpp src/view.hpp src/escape.cpp src/escape.hpp)
+set(ARMV5_PREPARATION_INPUTS CMakeLists.txt
+  include/armv5/core.hpp include/armv5/memory.hpp
+  src/jit/identity.hpp.in ${armv5_sources})
 set(ARMV5_INPUT_HASHES "")
 foreach(input IN LISTS ARMV5_PREPARATION_INPUTS)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${input}")
@@ -35,7 +51,7 @@ foreach(input IN LISTS ARMV5_PREPARATION_INPUTS)
   string(APPEND ARMV5_INPUT_HASHES "${input_hash}")
 endforeach()
 string(SHA256 ARMV5_SOURCE_ID "${ARMV5_INPUT_HASHES}")
-configure_file(src/identity.hpp.in generated/identity.hpp @ONLY)
+configure_file(src/jit/identity.hpp.in generated/identity.hpp @ONLY)
 
 include(CTest)
 if(BUILD_TESTING)

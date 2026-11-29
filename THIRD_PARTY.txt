@@ -5,6 +5,9 @@ local cpu12 and dsp56300 projects. LICENSE, .clang-format and .clang-tidy were
 copied from cpu12 (revision 717346a); its notices/license are preserved. No guest
 decoder, execution engine or JIT implementation was copied from another project.
 
+The release preset and LLVM compiler selection follow cpu12 revision
+5f909df4df6e07c5948b248183ae6653af613802 (GPL-3.0-only).
+
 Manufacturer manuals are copyright Arm Limited, Analog Devices, Inc., or Texas
 Instruments Incorporated as identified in each file. They are untracked local
 reference material, are not redistributed here and are not covered by this GPL.
