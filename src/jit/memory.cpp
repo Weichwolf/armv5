@@ -82,7 +82,55 @@ llvm::Value *Lowering::slow_access(
   return ir_.CreateTrunc(result, ir_.getInt32Ty());
 }
 
+std::pair<llvm::Value *, llvm::Value *>
+Lowering::cached_address(llvm::Value *address, unsigned kind, bool privileged) {
+  auto *tag = ir_.CreateLShr(address, c32(translation_shift));
+  const auto group = (unsigned(privileged) * 2 + kind) * translation_count;
+  auto *index = ir_.CreateZExt(ir_.CreateAnd(tag, c32(translation_count - 1)), ir_.getInt64Ty());
+  auto *tags = ir_.CreateGEP(ir_.getInt8Ty(), translations_, c64(group * sizeof(std::uint32_t)));
+  auto *tag_address = ir_.CreateGEP(ir_.getInt32Ty(), tags, index);
+  auto *cached = ir_.CreateLoad(ir_.getInt32Ty(), tag_address);
+  auto *biases =
+      ir_.CreateGEP(ir_.getInt8Ty(),
+                    translations_,
+                    c64(offsetof(CachedTranslations, biases) + (group * sizeof(std::uintptr_t))));
+  auto *bias = ir_.CreateLoad(ir_.getInt64Ty(), ir_.CreateGEP(ir_.getInt64Ty(), biases, index));
+  return {ir_.CreateICmpEQ(cached, tag), bias};
+}
+
 llvm::Value *Lowering::virtual_access(
+    Values &values, llvm::Value *address, unsigned width, unsigned operation, llvm::Value *value) {
+  if (operation == 2 || direct_mode_) {
+    return uncached_access(values, address, width, operation, value);
+  }
+  const auto &instruction = code_[indices_.at(emitting_pc_)];
+  const bool user =
+      instruction.operation == Operation::single && (instruction.word & 0x01200000) == 0x00200000;
+  const auto [valid, bias] = cached_address(address, operation, mode_ != user_mode && !user);
+  auto *hit = block("translation.hit");
+  auto *miss = block("translation.miss");
+  auto *merge = block("translation.result");
+  cold_branch(valid, hit, miss);
+  ir_.SetInsertPoint(hit);
+  auto *fast = mapped_access(address, width, bias, operation, value);
+  auto *previous = pending_signal_;
+  ir_.CreateBr(merge);
+  ir_.SetInsertPoint(miss);
+  auto *slow = uncached_access(values, address, width, operation, value);
+  auto *source = ir_.GetInsertBlock();
+  ir_.CreateBr(merge);
+  ir_.SetInsertPoint(merge);
+  auto *result = ir_.CreatePHI(ir_.getInt32Ty(), 2);
+  result->addIncoming(fast, hit);
+  result->addIncoming(slow, source);
+  auto *signal = ir_.CreatePHI(ir_.getInt32Ty(), 2);
+  signal->addIncoming(previous, hit);
+  signal->addIncoming(pending_signal_, source);
+  pending_signal_ = signal;
+  return result;
+}
+
+llvm::Value *Lowering::uncached_access(
     Values &values, llvm::Value *address, unsigned width, unsigned operation, llvm::Value *value) {
   auto *previous_signal = pending_signal_;
   auto role = operation == 0 ? CallbackBinding::Role::read : CallbackBinding::Role::write;
@@ -147,6 +195,11 @@ llvm::Value *Lowering::virtual_access(
 void Lowering::fetch_instruction(Values &values, llvm::Value *address, unsigned width) {
   if ((variant_.mapping.control & 1) == 0 ||
       (direct_mode_ && llvm::isa<llvm::ConstantInt>(address))) {
+    return;
+  }
+  const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(address);
+  if (verified_fetch_ && constant != nullptr &&
+      indices_.contains(static_cast<std::uint32_t>(constant->getZExtValue()))) {
     return;
   }
   auto *type = llvm::FunctionType::get(ir_.getInt32Ty(),
@@ -295,12 +348,13 @@ llvm::Value *Lowering::access(
   return result;
 }
 
-llvm::Value *Lowering::view_access(llvm::Value *address,
-                                   unsigned width,
-                                   unsigned operation,
-                                   llvm::Value *value) {
-  auto *pointer = ir_.CreateIntToPtr(
-      ir_.CreateAdd(view_base_, ir_.CreateZExt(address, ir_.getInt64Ty())), ir_.getPtrTy());
+llvm::Value *Lowering::mapped_access(llvm::Value *address,
+                                     unsigned width,
+                                     llvm::Value *base,
+                                     unsigned operation,
+                                     llvm::Value *value) {
+  auto *pointer = ir_.CreateIntToPtr(ir_.CreateAdd(base, ir_.CreateZExt(address, ir_.getInt64Ty())),
+                                     ir_.getPtrTy());
   auto *type = ir_.getIntNTy(width * 8);
   const bool swap_endian =
       ((variant_.mapping.control & 0x80) != 0) != (std::endian::native == std::endian::big);

@@ -41,6 +41,13 @@ is the standalone shortcut using the same lowering and binding, LLVM O3 and an
 eager native engine. Every export is materialized before it returns; execution
 never decodes or compiles. Standalone preparation time includes the entire path.
 
+`lower`, `load` and `bind` support concurrent calls for independent immutable
+inputs. Each lowering owns its LLVM context; binding copies native metadata and
+retains the consumer's code lifetime. A four-thread public-interface test compares
+artifacts and bitcode against serial preparation and executes each bound image.
+The current semantic container has one bitcode module of independent mode/state
+functions; partitioned parallel native preparation remains to be qualified.
+
 `Core::install(native, variant)` validates actual executable bytes and declared
 memory permissions/layout. It changes no guest state or time. Failed installation
 revokes any old binding. Installed images are immutable and can be shared between
@@ -164,6 +171,16 @@ successful callbacks that request yield. BX/BLX and SPSR exception returns retai
 their independent state-change semantics. V selects exception addresses in
 `0xffff0000..0xffff001c`; each actual high vector and its mode must be declared.
 Reset uses fixed low-vector/little-endian input pins (V=B=0).
+
+Exact MMU execution caches successful translations to host storage in 1KB units,
+including tiny pages and subpage permissions. Read and write validity
+are separate for User and privileged execution. Misses and faults use
+the existing precise helpers; SWP and incomplete storage granules stay there.
+Fetch-qualified units omit known-instruction fetch helpers after a cold proof
+against the existing TLB and installed code bindings; unqualified units retain
+precise instruction fetches. Cached writes exclude executable aliases. Mapping changes, TLB invalidation or
+replacement, memory rebinding, installation, reset and restore clear the derived
+cache. Snapshot TLB state remains architectural; no host pointers are restored.
 
 With the MMU disabled, missing physical storage or denied region permissions
 record external-abort status 8 in DFSR and the original access MVA in FAR. For

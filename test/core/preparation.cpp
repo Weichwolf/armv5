@@ -283,6 +283,7 @@ int main() {
     direct_memory();
     mapped_views();
     native_provider();
+    concurrent_preparation();
     bounds_and_snapshot();
     artifact_cache();
     callbacks_and_faults();

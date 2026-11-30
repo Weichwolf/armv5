@@ -5,8 +5,11 @@
 #include "support/isa.hpp"
 #include "support/mapped.hpp"
 
+#include <algorithm>
 #include <array>
+#include <barrier>
 #include <cstdint>
+#include <future>
 #include <limits>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/DebugInfo/DIContext.h>
@@ -222,4 +225,52 @@ void native_provider() {
       "consumer-owned image reports a real native fault");
   fixture::contains(result.fault.reason, "read at guest PC 0x0;");
 #endif
+}
+
+void concurrent_preparation() {
+  constexpr unsigned workers = 4;
+  std::barrier start(workers);
+  std::vector<std::future<void>> tasks;
+  for (unsigned index = 0; index < workers; ++index) {
+    fixture::Program code(0x1000 + (index * 0x100));
+    code.word(fixture::data(4, false, 0, 0, true, index + 1));
+    code.word(fixture::branch(code.pc(), {.address = code.address()}));
+    auto machine = std::make_unique<fixture::Machine>(code);
+    const auto sequential = armv5::Core::lower(machine->image());
+    auto provider = link(sequential);
+    std::vector<armv5::NativeSymbols::Symbol> symbols;
+    for (const auto &name : sequential.exports()) {
+      symbols.push_back({.name = name,
+                         .address = static_cast<std::uintptr_t>(
+                             checked(provider->jit->lookup(name)).getValue())});
+    }
+    tasks.push_back(std::async(
+        std::launch::async,
+        [machine = std::move(machine),
+         sequential,
+         provider,
+         symbols = std::move(symbols),
+         index,
+         &start] {
+          start.arrive_and_wait();
+          const auto declarations = machine->image();
+          const auto parallel = armv5::Core::lower(declarations);
+          const auto loaded = armv5::Core::load(declarations, {}, parallel.artifact());
+          fixture::require(std::ranges::equal(sequential.artifact(), parallel.artifact()) &&
+                               std::ranges::equal(sequential.bitcode(), loaded.bitcode()) &&
+                               std::ranges::equal(sequential.exports(), loaded.exports()),
+                           "concurrent lowering/loading is byte-identical to serial preparation");
+          const auto native = armv5::Core::bind(
+              loaded, {.symbols = symbols, .lifetime = provider, .report = {}, .fault_map = {}});
+          auto expected = machine->core->state();
+          const auto ram = machine->ram;
+          expected.registers.r[0] = index + 1;
+          expected.progress = {.instructions = 2, .base_cycles = 4};
+          (void)machine->core->install(native, 0);
+          (void)machine->run(2);
+          fixture::require(machine->core->state() == expected && machine->ram == ram,
+                           "concurrently bound independent images execute complete exact state");
+        }));
+  }
+  for (auto &task : tasks) { task.get(); }
 }

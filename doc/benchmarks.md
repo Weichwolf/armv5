@@ -1281,3 +1281,57 @@ armv5-166f28a081154b1dd19fb6cac70ce2b6e01069e25a47e9720cc97ac4532236b0-llvm-19.1
 ```
 
 Published `src/` 6,156 (+875), `test/` 11,092 (+1,579).
+
+## Exact translation reuse
+
+Measured on 2026-11-30 on Linux x86-64, Intel Core i5-10400, Clang/LLVM
+19.1.7 Release with the owner pinned to CPU 2. `armv5_bench all MAPPING exact`
+warms once and reports the median of three complete checked runs. Other local
+processes were active. The benchmark checks the numerical outputs, architectural
+state, touched memory and progress against the same oracle for each build.
+Guest instructions and base cycles agree across all mappings and builds.
+
+Published main is `cb6b23a`. The fetch-only measurement uses the candidate's
+fetch implementation with the data hit path and data cache population disabled
+in a local copy. The combined build enables both paths. I/GI and C/GI count
+retired host instructions and host cycles per retired guest instruction. The
+final column compares combined MMU-on I/GI with its own MMU-off I/GI.
+
+| Mapping | Kernel | Main I/GI | Fetch-only I/GI | Combined I/GI | Main C/GI | Fetch-only C/GI | Combined C/GI | Combined I/GI vs off |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| off | K1 | 8.330421 | 8.330421 | 8.330421 | 2.351347 | 2.357885 | 2.357119 | +0.000000 |
+| off | K2 | 6.287619 | 6.287619 | 6.287619 | 1.671582 | 1.680933 | 1.681912 | +0.000000 |
+| off | K3 | 5.585761 | 5.585761 | 5.585761 | 1.461843 | 1.489517 | 1.503536 | +0.000000 |
+| off | K4 | 12.107183 | 12.107184 | 12.107184 | 3.002843 | 3.016258 | 3.028642 | +0.000000 |
+| off | K5 | 8.007522 | 8.007523 | 8.007523 | 2.349914 | 2.346352 | 2.371345 | +0.000000 |
+| off | K6 | 12.871918 | 12.917468 | 12.917468 | 4.281064 | 4.203890 | 4.241780 | +0.000000 |
+| identity | K1 | 316.723005 | 171.725215 | 9.246742 | 118.393837 | 71.411079 | 2.572267 | +0.916321 |
+| identity | K2 | 317.365513 | 81.781847 | 5.821395 | 129.274497 | 30.440622 | 1.587874 | -0.466223 |
+| identity | K3 | 309.712974 | 77.860335 | 5.169771 | 126.374176 | 28.963253 | 1.448541 | -0.415991 |
+| identity | K4 | 349.446507 | 112.348364 | 11.625277 | 139.110889 | 43.216680 | 3.090914 | -0.481906 |
+| identity | K5 | 341.806156 | 203.959249 | 7.009695 | 123.140242 | 75.739998 | 1.841942 | -0.997828 |
+| identity | K6 | 329.732068 | 176.241270 | 13.830799 | 123.984750 | 74.627583 | 4.423178 | +0.913331 |
+| remapped | K1 | 332.074000 | 180.164670 | 9.296706 | 120.039383 | 67.623994 | 2.577308 | +0.966286 |
+| remapped | K2 | 332.841852 | 86.258186 | 5.828134 | 132.346240 | 31.102231 | 1.599712 | -0.459485 |
+| remapped | K3 | 325.282728 | 82.574995 | 5.169783 | 129.477133 | 29.524518 | 1.399955 | -0.415979 |
+| remapped | K4 | 366.803651 | 118.705509 | 11.625289 | 143.153850 | 44.087121 | 3.073598 | -0.481895 |
+| remapped | K5 | 361.805034 | 217.355981 | 7.009868 | 126.587355 | 77.913103 | 1.827517 | -0.997655 |
+| remapped | K6 | 345.184543 | 184.674264 | 13.880725 | 126.443712 | 70.915169 | 4.425692 | +0.963257 |
+
+Verified executable ranges use the prepared entry without a per-instruction
+fetch call. Admission checks live TLB precedence in each 1 KiB granule, including
+an older locked subpage inside a newly filled section. Cold or unqualified
+fetches retain the permission and backing checks. Data reuse is limited to
+admitted ordinary RAM with separate read, write and privilege tags. Table
+changes retain the architectural TLB contents until invalidated or replaced.
+Exact I/O, SWP, code aliases and architectural faults use the checked paths.
+
+The maximum combined MMU increment is 0.966 I/GI (remapped K1),
+within the 3 I/GI target. The fetch-only run attributes the first reduction to
+verified fetch and leaves the measured cost of checked data translations visible.
+Cycle costs include the shared run boundary and K6's IRQ delivery.
+
+The combined MMU-off images have the same native text sizes as main. Under
+identity mapping, the largest image is K4. Its text grows from 90,283 to
+119,369 bytes and standalone LLVM preparation from 1.609 to 3.535 seconds
+on this host.

@@ -55,6 +55,8 @@ checked through `Core::lower`; no private decoder or alternate executor is used.
 | R1 register retention | Qualified in existing SSA mode/state CFG; native K4/K6 register-field attribution is in `benchmarks.md` |
 | Full virtual address-space backing | The guarded b1 baseline is retained in the results. One 4 GiB benchmark fixture now runs Exact and Direct with MMU off, identity sections and non-identity sections. |
 | Direct host-MMU views | Qualified on Linux x86-64; counters and eligibility limits in `benchmarks.md`. `test/core/views.cpp` covers section/large/small/tiny mappings, domains/AP, FCSE, privilege, subpages and lockdown; `test/core/direct.cpp` covers real faults, TCM, aliases, stale TLB, snapshots and I/O fallback. `test/isa/mapped.cpp` covers typed ARM/Thumb accesses and `test/isa/aliases.cpp` exercises optimized physical-alias and wrap dependencies. |
+| Exact MMU translation cache | Public ISA/core fixtures retained; added unified-TLB replacement, execute-permission loss between units, loop-tail fetch faults across code pages and same-page undeclared backing-hole regressions, plus optimized alias/wrap/copy checks in Exact and Direct. Counters and qualification in `benchmarks.md`. |
+| Parallel preparation | Four-thread `lower`/`load`/`bind` test compares serial artifacts/bitcode and executes independently bound images. Partitioned parallel native preparation remains open. |
 | Cross-unit flag liveness | Pending before CoreMark |
 | CoreMark 1.0 external reference point | After those optimization steps |
 | Sanitizer qualification of own and generated code | After A5; pending |

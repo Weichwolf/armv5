@@ -294,9 +294,7 @@ Lowering::Lowering(Image &image,
                    const Variant &variant,
                    llvm::Module &module,
                    const std::string &name,
-                   std::uint32_t mode,
-                   bool thumb,
-                   bool direct,
+                   const Unit &unit,
                    llvm::DIBuilder &debug)
     : image_(image),
       variant_(variant),
@@ -308,9 +306,10 @@ Lowering::Lowering(Image &image,
                                  llvm::GlobalValue::ExternalLinkage,
                                  name,
                                  module)),
-      mode_(mode),
-      thumb_(thumb),
-      direct_mode_(direct),
+      mode_(unit.mode),
+      thumb_(unit.thumb),
+      direct_mode_(unit.direct),
+      verified_fetch_(unit.verified),
       runtime_(function_->getArg(0)) {
   function_->addFnAttr(llvm::Attribute::NoUnwind);
   auto *file = debug.createFile("armv5-v" + std::to_string(variant.id), "");
@@ -467,6 +466,19 @@ void Lowering::signal_guard(const Instruction &instruction,
   auto *cold = block("event");
   cold_branch(ir_.CreateICmpEQ(pending_signal_, c32(0)), ordinary, cold);
   ir_.SetInsertPoint(cold);
+  if (verified_fetch_ && instruction.terminates) {
+    auto *resume = block("event.resume");
+    auto *recheck = block("fetch.recheck");
+    cold_branch(ir_.CreateICmpNE(pending_signal_, c32(static_cast<unsigned>(Signal::redispatch))),
+                resume,
+                recheck);
+    ir_.SetInsertPoint(recheck);
+    auto rechecked = values;
+    if (!emit_event(instruction, rechecked, old_status, false)) {
+      transfer(rechecked, rechecked.r[15], exchanges(instruction), TransferExit::owner);
+    }
+    ir_.SetInsertPoint(resume);
+  }
   // A successful PC load still owes its architectural branch/exception return.
   // Faulting accesses have already left before retirement in slow_access.
   const bool redispatch = instruction.operation == Operation::system_write &&
@@ -977,6 +989,9 @@ void Lowering::emit() {
   cycle_bound_ = load(ir_.getInt64Ty(), offsetof(Runtime, cycle_bound));
   direct_ = load(ir_.getPtrTy(), offsetof(Runtime, direct));
   if (direct_mode_) { view_base_ = load(ir_.getInt64Ty(), offsetof(Runtime, view_base)); }
+  if ((variant_.mapping.control & 1) != 0 && !direct_mode_) {
+    translations_ = load(ir_.getPtrTy(), offsetof(Runtime, translations));
+  }
   exit_ = join("exit");
   llvm::IRBuilder<> exit_builder(exit_.block);
   exit_signal_ = exit_builder.CreatePHI(ir_.getInt32Ty(), 2);
@@ -1035,10 +1050,11 @@ void lower_llvm(Image &image) {
   }
   for (const auto &unit : image.units) {
     const auto &variant = image.variants[unit.variant];
+    const auto *const suffix = unit.verified ? "f" : "e";
     const auto name = "armv5_" + image.key + "_v" + std::to_string(variant.id) + "_m" +
                       std::to_string(unit.mode) + (unit.thumb ? "t" : "a") +
-                      (unit.direct ? "d" : "e");
-    Lowering(image, variant, module, name, unit.mode, unit.thumb, unit.direct, debug).emit();
+                      (unit.direct ? "d" : suffix);
+    Lowering(image, variant, module, name, unit, debug).emit();
     image.exports.push_back(name);
   }
   debug.finalize();

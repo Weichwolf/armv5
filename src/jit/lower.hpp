@@ -91,9 +91,7 @@ public:
            const Variant &variant,
            llvm::Module &module,
            const std::string &name,
-           std::uint32_t mode,
-           bool thumb,
-           bool direct,
+           const Unit &unit,
            llvm::DIBuilder &debug);
   void emit();
 
@@ -106,13 +104,27 @@ private:
   llvm::Function *function_;
   std::uint32_t mode_;
   bool thumb_, direct_mode_;
+  bool verified_fetch_;
   bool admitted_path_ = false;
   std::uint32_t emitting_pc_ = 0;
   llvm::Value *runtime_, *instruction_bound_{nullptr}, *cycle_bound_{nullptr}, *direct_{nullptr};
-  llvm::Value *view_base_ = nullptr;
+  llvm::Value *view_base_ = nullptr, *translations_ = nullptr;
+  std::pair<llvm::Value *, llvm::Value *>
+  cached_address(llvm::Value *address, unsigned kind, bool privileged);
+  llvm::Value *uncached_access(
+      Values &values, llvm::Value *address, unsigned width, unsigned operation, llvm::Value *value);
   [[nodiscard]] bool use_view() const;
+  llvm::Value *mapped_access(llvm::Value *address,
+                             unsigned width,
+                             llvm::Value *base,
+                             unsigned operation,
+                             llvm::Value *value);
+
   llvm::Value *
-  view_access(llvm::Value *address, unsigned width, unsigned operation, llvm::Value *value);
+  view_access(llvm::Value *address, unsigned width, unsigned operation, llvm::Value *value) {
+    return mapped_access(address, width, view_base_, operation, value);
+  }
+
   llvm::Value *pending_signal_ = nullptr, *abort_base_ = nullptr;
   unsigned abort_register_ = 0, access_count_ = 1;
   llvm::Value *access_first_ = nullptr;

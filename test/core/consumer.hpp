@@ -6,3 +6,5 @@ void mapped_memory();
 void direct_memory();
 void mapped_views();
 void native_provider();
+
+void concurrent_preparation();

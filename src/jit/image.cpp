@@ -291,9 +291,10 @@ void validate_links(const CodeImage &input, const Image &image) {
   }
 }
 
-void append_units(Image &image, const std::set<std::pair<std::uint32_t, bool>> &modes) {
+void append_units(Image &image, const std::set<std::pair<std::uint32_t, bool>> &modes, bool mmu) {
   for (const auto &[mode, thumb] : modes) {
     image.units.push_back({image.variants.size(), mode, thumb, false});
+    if (mmu) { image.units.push_back({image.variants.size(), mode, thumb, false, true}); }
     if (image.options.memory_mode == CompileOptions::MemoryMode::direct) {
       image.units.push_back({image.variants.size(), mode, thumb, true});
     }
@@ -370,7 +371,7 @@ Image describe(const CodeImage &input, const CompileOptions &options) {
     for (const auto &span : copy.spans) {
       for (const auto mode : span.modes) { modes.emplace(mode, span.thumb); }
     }
-    append_units(result, modes);
+    append_units(result, modes, (copy.mapping.control & 1) != 0);
     result.variants.push_back(std::move(copy));
   }
   validate_links(input, result);

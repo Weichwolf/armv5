@@ -111,11 +111,15 @@ struct Core::Impl {
   std::shared_ptr<const detail::Native> binding;
   std::size_t variant_index = 0;
   std::uint32_t revocation_address = 0;
-  std::array<detail::Entry, 64> mode_entries{};
+  std::array<detail::Entry, 64> mode_entries{}, verified_entries{};
   std::vector<detail::DirectRegion> direct;
   std::vector<HostRange> code_ranges;
   std::string identity, pending_image;
   detail::Mmu mmu;
+  detail::CachedTranslations translations;
+  std::uint64_t translation_generation = 0;
+  std::uint32_t fetch_ready = 0;
+  bool fetch_active = false;
   detail::View view;
   bool view_ready = false, view_privileged = true;
 
@@ -142,12 +146,19 @@ struct Core::Impl {
 
   Impl(Memory memory, Io callbacks) : io(callbacks) {
     runtime.owner = this;
+    runtime.translations = &translations;
     runtime.access = &access;
     runtime.virtual_access = &virtual_access;
     runtime.fetch = &fetch;
     runtime.invalidate = &invalidate;
     runtime.invalidate_code = &invalidate_code;
     rebind(memory);
+  }
+
+  void clear_translations() {
+    translations.tags.fill(~std::uint32_t{0});
+    fetch_ready = 0;
+    translation_generation = mmu.generation;
   }
 
   void stopped() const {
@@ -285,6 +296,7 @@ struct Core::Impl {
         runtime.signal = static_cast<std::uint32_t>(detail::Signal::yielded);
         return false;
       case detail::Signal::mapping_change:
+        clear_translations();
         if (!detail::same_mapping(runtime.system.mapping,
                                   binding->image->variants[variant_index].mapping)) {
           revoked = true;
@@ -294,6 +306,7 @@ struct Core::Impl {
         runtime.signal = static_cast<std::uint32_t>(detail::Signal::none);
         return true;
       case detail::Signal::redispatch:
+        clear_translations();
         reconcile_view();
         runtime.signal = static_cast<std::uint32_t>(detail::Signal::none);
         return true;
@@ -359,6 +372,7 @@ struct Core::Impl {
   void rebind(Memory memory) {
     stopped();
     binding.reset();
+    clear_translations();
     direct.clear();
     code_ranges.clear();
     code_bindings.clear();
@@ -652,6 +666,29 @@ struct Core::Impl {
     runtime->address = pc;
   }
 
+  void cache_translation(const detail::Mmu::Translation &translated,
+                         std::uint32_t address,
+                         detail::TranslationKind access_kind,
+                         bool privileged) {
+    const auto kind = static_cast<unsigned>(access_kind);
+    const auto tag = address >> detail::translation_shift;
+    const auto index = ((unsigned(privileged) * 2 + kind) * detail::translation_count) +
+                       (tag % detail::translation_count);
+    constexpr auto page_size = 1U << detail::translation_shift;
+    const auto offset = address & (page_size - 1);
+    if (translated.available < page_size - offset) { return; }
+    const auto physical = translated.physical - offset;
+    const auto storage = storage_address(physical, false);
+    if (storage.available < page_size) { return; }
+    const auto *region = this->region(storage.relative, page_size, storage.space);
+    if (region == nullptr || (kind == 1 ? !region->writable : !region->readable)) { return; }
+    const auto bytes = region->bytes.subspan(storage.relative - region->address, page_size);
+    if (kind == 1 && code_overlap(bytes)) { return; }
+    const auto page = address - offset;
+    translations.tags[index] = tag;
+    translations.biases[index] = reinterpret_cast<std::uintptr_t>(bytes.data()) - page;
+  }
+
   static std::uint64_t virtual_access(detail::Runtime *runtime,
                                       std::uint32_t address,
                                       detail::Runtime::Width access_width,
@@ -671,6 +708,7 @@ struct Core::Impl {
                        .replacement = page_read,
                        .callbacks = callbacks == detail::Runtime::Callbacks::invoke};
     const auto replacement = static_cast<std::uintptr_t>(data_callback);
+    const auto generation = owner.mmu.generation;
     auto translated =
         owner.mmu.translate(runtime->system,
                             address,
@@ -679,6 +717,7 @@ struct Core::Impl {
                              .commit = true},
                             &TableReader::read,
                             &reader);
+    if (owner.translation_generation != owner.mmu.generation) { owner.clear_translations(); }
     if (width == 4) { translated.mva |= first & 3; }
     if (owner.translation_failure(translated, false, address)) { return access_failure; }
     const auto storage = owner.storage_address(translated.physical, false);
@@ -719,6 +758,16 @@ struct Core::Impl {
           (translated.mva & page_mask) == (start & page_mask) ? first_end : last;
       runtime->signal = static_cast<std::uint32_t>(detail::Signal::data_abort);
     }
+    if (operation < 2 && (result & access_failure) == 0) {
+      owner.cache_translation(translated,
+                              address,
+                              static_cast<detail::TranslationKind>(operation),
+                              privilege == detail::Runtime::Privilege::privileged);
+    }
+    if (owner.fetch_active && generation != owner.mmu.generation && runtime->signal == 0 &&
+        (result & access_failure) == 0) {
+      runtime->signal = static_cast<std::uint32_t>(detail::Signal::redispatch);
+    }
     return result;
   }
 
@@ -741,6 +790,7 @@ struct Core::Impl {
         {.privileged = mode != detail::user_mode, .writing = false, .commit = true},
         &TableReader::read,
         &reader);
+    if (owner.translation_generation != owner.mmu.generation) { owner.clear_translations(); }
     if (translated.status == detail::Mmu::Status::ready) {
       const auto storage = owner.storage_address(translated.physical, true);
       const auto *region = owner.region(storage.relative, width, storage.space);
@@ -760,6 +810,11 @@ struct Core::Impl {
           runtime->address = address;
           return runtime->signal;
         }
+        if (owner.fetch_ready == 0) { owner.qualify_fetches(); }
+        if (!owner.fetch_active && runtime->signal == 0 &&
+            (owner.fetch_ready & (mode == detail::user_mode ? 1U : 2U)) != 0) {
+          runtime->signal = static_cast<std::uint32_t>(detail::Signal::redispatch);
+        }
         return runtime->signal;
       }
     }
@@ -771,7 +826,9 @@ struct Core::Impl {
   static void
   invalidate(detail::Runtime *runtime, std::uint32_t address, unsigned single) noexcept {
     const detail::Escape::Suspend suspension;
-    static_cast<Impl *>(runtime->owner)->mmu.invalidate(single != 0, address);
+    auto &owner = *static_cast<Impl *>(runtime->owner);
+    owner.mmu.invalidate(single != 0, address);
+    owner.clear_translations();
   }
 
   void validate_code(const detail::Variant &variant) {
@@ -1024,8 +1081,14 @@ struct Core::Impl {
 
   void select_entries() {
     mode_entries.fill(nullptr);
+    verified_entries.fill(nullptr);
     const auto &units = binding->image->units;
     for (std::size_t index = 0; index < units.size(); ++index) {
+      if (units[index].variant == variant_index && units[index].verified) {
+        verified_entries[units[index].mode | (units[index].thumb ? thumb_bit : 0)] =
+            binding->entries[index];
+        continue;
+      }
       const bool selected_direct =
           view_ready && ((units[index].mode != detail::user_mode) == view_privileged);
       if (units[index].variant == variant_index && units[index].direct == selected_direct) {
@@ -1105,6 +1168,7 @@ struct Core::Impl {
     }
     switch (static_cast<detail::Signal>(runtime.signal)) {
       case detail::Signal::mapping_change:
+        clear_translations();
         failure(Fault::Kind::changed_code,
                 runtime.address,
                 "CP15 mapping changed the prepared memory context");
@@ -1127,6 +1191,38 @@ struct Core::Impl {
       default:
         failure(Fault::Kind::unprepared, runtime.address, "undeclared instruction target");
         break;
+    }
+  }
+
+  [[nodiscard]] bool fetch_binding_ready(CodeBinding code, bool privileged) const {
+    // A retained subpage may take precedence within a newer section mapping.
+    constexpr auto granule = 1U << detail::translation_shift;
+    for (std::uint32_t offset = 0; offset < code.size;) {
+      const auto mva = detail::Mmu::modified(runtime.system.mapping, code.address + offset);
+      const auto *entry = mmu.find(mva);
+      if (entry == nullptr) { return false; }
+      const auto size = std::min(code.size - offset, granule - (mva & (granule - 1)));
+      const auto translated =
+          detail::Mmu::permissions(runtime.system,
+                                   *entry,
+                                   mva,
+                                   {.privileged = privileged, .writing = false, .commit = false});
+      if (translated.status != detail::Mmu::Status::ready ||
+          translated.physical != code.physical + offset || translated.available < size) {
+        return false;
+      }
+      offset += size;
+    }
+    return true;
+  }
+
+  void qualify_fetches() {
+    fetch_ready = 4; // Qualified, with independent User/privileged validity bits.
+    for (const bool privileged : {false, true}) {
+      const bool ready = std::ranges::all_of(code_bindings, [this, privileged](CodeBinding code) {
+        return fetch_binding_ready(code, privileged);
+      });
+      if (ready) { fetch_ready |= privileged ? 2U : 1U; }
     }
   }
 
@@ -1155,7 +1251,16 @@ struct Core::Impl {
         return false;
       }
     } else {
+      if ((runtime.system.mapping.control & 1) == 0) {
+        entry(&runtime);
+        return true;
+      }
+      if (fetch_ready == 0) { qualify_fetches(); }
+      fetch_active =
+          (fetch_ready & ((runtime.cpsr & mode_bits) == detail::user_mode ? 1U : 2U)) != 0;
+      if (fetch_active) { entry = verified_entries[runtime.cpsr & (mode_bits | thumb_bit)]; }
       entry(&runtime);
+      fetch_active = false;
     }
     return true;
   }
@@ -1283,6 +1388,7 @@ NativeImage Core::compile(const CodeImage &image, const CompileOptions &options)
 PreparationReport Core::install(const NativeImage &image, std::uint32_t variant) {
   impl_->stopped();
   impl_->binding.reset();
+  impl_->clear_translations();
   impl_->direct.clear();
   impl_->code_ranges.clear();
   impl_->code_bindings.clear();
@@ -1323,6 +1429,7 @@ PreparationReport Core::install(const NativeImage &image, std::uint32_t variant)
   impl_->binding = image.impl_;
   impl_->variant_index = static_cast<std::size_t>(found - variants.begin());
   impl_->select_entries();
+  if ((found->mapping.control & 1) != 0) { impl_->qualify_fetches(); }
   return image.report();
 }
 
@@ -1338,6 +1445,7 @@ Registers Core::registers() const {
 
 void Core::set_registers(const Registers &registers) {
   impl_->stopped();
+  impl_->clear_translations();
   if (!detail::valid_mode(registers.cpsr & mode_bits)) {
     throw std::invalid_argument("invalid processor mode");
   }
@@ -1396,6 +1504,7 @@ void Core::restore(const Snapshot &snapshot) {
   }
   impl_->runtime.banks = snapshot.impl_->state.banks;
   impl_->mmu = snapshot.impl_->mmu;
+  impl_->clear_translations();
   impl_->external_entry = snapshot.impl_->external_entry;
   impl_->pending_image = snapshot.impl_->pending_image;
   impl_->runtime.instructions = snapshot.impl_->state.progress.instructions;
@@ -1465,6 +1574,7 @@ void Core::reset(std::uint32_t vector) {
   const auto data_tcm = impl_->runtime.system.mapping.data_tcm & tcm_size_bits;
   impl_->runtime.system = {};
   impl_->mmu = {};
+  impl_->clear_translations();
   impl_->runtime.system.mapping.instruction_tcm = instruction_tcm;
   impl_->runtime.system.mapping.data_tcm = data_tcm;
   if (impl_->binding &&

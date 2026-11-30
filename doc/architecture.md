@@ -123,12 +123,10 @@ Hoist checks only with a valid alias or permission proof. Keep the host stack
 bounded across guest loops. Host SIMD is used only where guest dependencies and
 the numerical contract are proved and the benefit is measured.
 
-The full-address-space benchmark consumer reserves 4 GiB with protected code,
-low holes and sparse shared RAM through the existing public Memory interface.
-It measures the existing guarded path without changing production lowering;
-the ordinary kernels retain their original layouts. Direct access through
-host-MMU views, including guest remapping, remains a subsequent implementation
-step. The baseline and native memory-cost attribution are in `benchmarks.md`.
+One benchmark consumer lends 4 GiB with protected code, low holes and sparse
+shared RAM through the public Memory interface. The same programs and inputs run
+in Exact and Direct mode with the MMU off, identity sections or remapped sections.
+Current results and the earlier guarded baseline are in `benchmarks.md`.
 
 CP15 register reads load only the required private runtime fields; register-only
 writes leave through a real exit, so no unused system-register PHIs are carried
@@ -162,6 +160,28 @@ calling I/O. Code changes through translated aliases and physical remaps revoke
 bindings. Unified TLB state and lockdown continuation belong to snapshots, not
 ordinary state inspection. TLB invalidation revokes M=1 bindings through declared
 transitions.
+
+Exact preparation emits checked and fetch-qualified mode/state units. Cold
+qualification consults the actual unified TLB without filling it or calling I/O:
+every installed code binding must retain its physical backing and permission.
+User and privileged validity are independent. The current proof conservatively
+covers all code in the variant. Qualified units omit known-instruction fetches;
+unknown targets retain exact validation. An initial real fetch can leave cold
+before retirement to select the newly qualified unit. TLB insertion/replacement,
+invalidation, mapping or lockdown changes, installation and owner restore/rebind
+invalidate the proof. A data-side TLB change leaves after the complete instruction;
+PC loads and exception returns finish their architectural transfer before the
+owner requalifies. Unqualified units retain precise per-instruction fetch faults, including the
+counter and branch of a counted loop.
+
+A derived direct-mapped data translation cache avoids the lookup/permission/storage
+helpers on Exact hits. Each privilege has independent read and write tags with
+host biases; its 1KB granule follows the smallest architectural permission unit.
+Only the existing MMU can fill it, and architectural TLB mutations discard derived
+entries. Whole storage granules and non-code writes use the same typed volatile
+access emitter as Direct. Partial storage, atomic swaps and failures retain
+helpers. Snapshot TLB state remains architectural; no cached host pointer is
+restored. Native measurements are in `benchmarks.md`.
 
 Cache controls do not add cache contents to the memory path or snapshots. Data
 maintenance/drain operations leave consumer storage unchanged, and test-clean

@@ -50,7 +50,7 @@ void prepare(fixture::MappedMachine &machine, bool wrapping) {
   machine.prepare();
 }
 
-void store_then_reload(bool wrapping) {
+void store_then_reload(bool wrapping, armv5::CompileOptions::MemoryMode memory) {
   fixture::Program code(entry);
   if (wrapping) {
     constexpr unsigned immediate_4096 = 0xa01;
@@ -65,7 +65,7 @@ void store_then_reload(bool wrapping) {
   code.word(fixture::transfer(true, false, 3, 2, 0));
   code.word(fixture::transfer(false, false, 0, 1, 0));
   code.word(fixture::transfer(true, false, 4, 2, 0));
-  fixture::MappedMachine machine(code, working_size, armv5::CompileOptions::MemoryMode::direct);
+  fixture::MappedMachine machine(code, working_size, memory);
   const auto physical = wrapping ? 0x2ffffcU : backing;
   const auto offset = physical - table;
   fixture::put(std::span(machine.ram).subspan(offset, 4), initial);
@@ -81,11 +81,11 @@ void store_then_reload(bool wrapping) {
   expected.progress = {.instructions = 5, .base_cycles = 5};
   (void)machine.run(5);
   fixture::require(machine.core->state() == expected && machine.ram == expected_ram,
-                   "optimized Direct store/reload preserves real aliases and variable 32-bit wrap");
+                   "optimized store/reload preserves real aliases and variable 32-bit wrap");
   machine.verify_storage();
 }
 
-void shifted_copy() {
+void shifted_copy(armv5::CompileOptions::MemoryMode memory) {
   constexpr unsigned immediate_first = 0x601;
   constexpr unsigned immediate_second = 0x603;
   constexpr unsigned immediate_256 = 0xc01;
@@ -100,7 +100,7 @@ void shifted_copy() {
   code.word(fixture::transfer(false, false, 4, 2, 4, false));
   code.word(fixture::data(2, true, 3, 3, true, 1));
   code.word(fixture::branch(code.pc(), {.address = loop}, 1));
-  fixture::MappedMachine machine(code, working_size, armv5::CompileOptions::MemoryMode::direct);
+  fixture::MappedMachine machine(code, working_size, memory);
   const auto offset = backing - table;
   for (unsigned index = 0; index <= words; ++index) {
     fixture::put(std::span(machine.ram).subspan(offset + (index * 4), 4), initial + index);
@@ -127,7 +127,10 @@ void shifted_copy() {
 } // namespace
 
 void mapped_aliases() {
-  store_then_reload(false);
-  store_then_reload(true);
-  shifted_copy();
+  for (const auto memory :
+       {armv5::CompileOptions::MemoryMode::exact, armv5::CompileOptions::MemoryMode::direct}) {
+    store_then_reload(false, memory);
+    store_then_reload(true, memory);
+    shifted_copy(memory);
+  }
 }
