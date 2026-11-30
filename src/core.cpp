@@ -1194,20 +1194,33 @@ struct Core::Impl {
     }
   }
 
+  [[nodiscard]] bool fetch_binding_ready(CodeBinding code, bool privileged) const {
+    // A retained subpage may take precedence within a newer section mapping.
+    constexpr auto granule = 1U << detail::translation_shift;
+    for (std::uint32_t offset = 0; offset < code.size;) {
+      const auto mva = detail::Mmu::modified(runtime.system.mapping, code.address + offset);
+      const auto *entry = mmu.find(mva);
+      if (entry == nullptr) { return false; }
+      const auto size = std::min(code.size - offset, granule - (mva & (granule - 1)));
+      const auto translated =
+          detail::Mmu::permissions(runtime.system,
+                                   *entry,
+                                   mva,
+                                   {.privileged = privileged, .writing = false, .commit = false});
+      if (translated.status != detail::Mmu::Status::ready ||
+          translated.physical != code.physical + offset || translated.available < size) {
+        return false;
+      }
+      offset += size;
+    }
+    return true;
+  }
+
   void qualify_fetches() {
     fetch_ready = 4; // Qualified, with independent User/privileged validity bits.
     for (const bool privileged : {false, true}) {
-      const bool ready = std::ranges::all_of(code_bindings, [&](CodeBinding code) {
-        const auto mva = detail::Mmu::modified(runtime.system.mapping, code.address);
-        const auto *entry = mmu.find(mva);
-        if (entry == nullptr) { return false; }
-        const auto translated =
-            detail::Mmu::permissions(runtime.system,
-                                     *entry,
-                                     mva,
-                                     {.privileged = privileged, .writing = false, .commit = false});
-        return translated.status == detail::Mmu::Status::ready &&
-               translated.physical == code.physical && translated.available >= code.size;
+      const bool ready = std::ranges::all_of(code_bindings, [this, privileged](CodeBinding code) {
+        return fetch_binding_ready(code, privileged);
       });
       if (ready) { fetch_ready |= privileged ? 2U : 1U; }
     }

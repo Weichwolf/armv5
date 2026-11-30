@@ -763,6 +763,70 @@ void fetch_backing_hole() {
                    "a cached declared fetch cannot admit an undeclared backing hole on its page");
 }
 
+void fetch_overlapping_translations() {
+  constexpr std::uint32_t warmup_pc = 0x00301000;
+  constexpr std::uint32_t start = 0x1ffc;
+  constexpr std::uint32_t shadowed_page = 0x2000;
+  constexpr std::uint32_t abort_vector = 12;
+  constexpr std::uint32_t coarse_code_table = 0x8001;
+  constexpr std::uint32_t code_section = 0x00100c12;
+  constexpr std::uint32_t warmup_section = 0x00400c12;
+  constexpr std::uint32_t shadowed_descriptor = 0x00302ff2;
+  fixture::Program warmup(warmup_pc);
+  warmup.word(fixture::transfer(true, false, 3, 0, 0));
+  fixture::Program code(start);
+  code.word(fixture::data(13, false, 1, 0, true, 1));
+  code.word(fixture::data(13, false, 2, 0, true, 2));
+  fixture::Program handler(abort_vector);
+  handler.word(fixture::data(13, false, 7, 0, true, 7));
+  fixture::MmuMachine machine({{.program = warmup, .modes = {fixture::supervisor_mode}},
+                               {.program = code, .modes = {fixture::supervisor_mode}},
+                               {.program = handler, .modes = {fixture::abort_mode}}},
+                              {abort_vector});
+  machine.first(0, coarse_code_table);
+  machine.first(3, warmup_section);
+  fixture::put(std::span(machine.pages).subspan(8, 4), shadowed_descriptor);
+  fixture::put(std::span(machine.alternate).subspan(shadowed_page, 4), old_value);
+  const std::array variants{armv5::CodeVariant{.id = 0,
+                                               .spans = std::span(machine.spans).first(1),
+                                               .entries = std::span(machine.entries).first(1),
+                                               .mapping = machine.mapping()},
+                            armv5::CodeVariant{.id = 1,
+                                               .spans = std::span(machine.spans).subspan(1),
+                                               .entries = std::span(machine.entries).subspan(1),
+                                               .mapping = machine.mapping()}};
+  const auto native = armv5::Core::compile({.identity = "authored-overlapping-fetch-translations",
+                                            .variants = variants,
+                                            .layouts = {},
+                                            .transitions = {},
+                                            .interrupt_vectors = machine.vectors});
+  auto registers = machine.core->registers();
+  registers.system.mapping = machine.mapping();
+  registers.system.tlb_lockdown = preserve;
+  registers.r[15] = warmup_pc;
+  registers.r[0] = shadowed_page;
+  machine.core->set_registers(registers);
+  (void)machine.core->install(native, 0);
+  fixture::require(machine.core->run(1).progress.instructions == 1 &&
+                       machine.core->registers().r[3] == old_value,
+                   "the warmup must install the locked translation of the shadowed page");
+
+  machine.first(0, code_section);
+  registers = machine.core->registers();
+  registers.r[15] = start;
+  machine.core->set_registers(registers);
+  (void)machine.core->install(native, 1);
+  const auto after = machine.core->run_until(machine.core->state().progress.base_cycles + 4);
+  registers = machine.core->registers();
+  fixture::require(
+      after.execution == armv5::ExecutionState::ready &&
+          after.progress == armv5::Progress{.instructions = 1, .base_cycles = 4} &&
+          registers.r[1] == 1 && registers.r[2] == 0 && registers.r[7] == 0 &&
+          registers.r[15] == abort_vector && registers.r[14] == shadowed_page + 4 &&
+          registers.spsr == initial_cpsr && registers.system.instruction_fault_status == 8,
+      "a larger code translation must preserve the older locked page's precise Prefetch Abort");
+}
+
 void translation_replacement(bool big) {
   constexpr std::uint32_t count = 64;
   constexpr std::uint32_t first_virtual = 0x02000000;
@@ -814,6 +878,7 @@ void mmu_lifecycle() {
   loop_tail_fetch_abort();
   fetch_permission_transition();
   fetch_backing_hole();
+  fetch_overlapping_translations();
   translation_replacement(false);
   translation_replacement(true);
   multiple_callback_yield();
