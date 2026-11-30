@@ -81,6 +81,7 @@ const Mmu::Entry *Mmu::find(std::uint32_t mva) const {
 }
 
 void Mmu::insert(const Entry &entry, Registers::System &system) {
+  ++generation;
   auto &lockdown = system.tlb_lockdown;
   if ((lockdown & 1) != 0) {
     const auto selected = (lockdown >> victim_shift) & 7;
@@ -188,6 +189,7 @@ Mmu::Translation Mmu::translate(
 }
 
 void Mmu::invalidate(bool single, std::uint32_t mva) {
+  ++generation;
   for (auto &entry : normal) {
     if (!single || contains(entry, mva)) { entry = {}; }
   }

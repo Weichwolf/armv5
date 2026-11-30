@@ -42,6 +42,15 @@ struct DirectRegion {
   std::uint32_t safe_write;
 };
 
+inline constexpr unsigned translation_shift = 10, translation_count = 256;
+
+enum class TranslationKind : std::uint8_t { read, write };
+
+struct CachedTranslations {
+  std::array<std::uint32_t, std::size_t{translation_count} * 4> tags{};
+  std::array<std::uintptr_t, std::size_t{translation_count} * 4> biases{};
+};
+
 struct Runtime {
   std::array<std::uint32_t, 16> r{};
   std::uint32_t cpsr = Registers::reset_cpsr, spsr = 0;
@@ -85,6 +94,7 @@ struct Runtime {
                                   std::uint32_t) noexcept;
   InvalidateCode invalidate_code = nullptr;
   std::uintptr_t view_base = 0;
+  CachedTranslations *translations = nullptr;
 };
 
 static_assert(std::is_standard_layout_v<Runtime>);

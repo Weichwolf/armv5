@@ -92,6 +92,7 @@ Values Lowering::observable_values(Values values) {
 }
 
 void Lowering::loop_grant(const Block &body) {
+  if (translations_ != nullptr && !verified_fetch_) { return; }
   const auto counter = loop_counter(body);
   if (!counter) { return; }
   const auto initial = body.head.values;

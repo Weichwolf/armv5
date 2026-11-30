@@ -645,9 +645,177 @@ void code_remap(bool same_bytes) {
                    "remapped declared unit runs actual destination code");
 }
 
+void loop_tail_fetch_abort() {
+  constexpr std::uint32_t start = 0x1ff8;
+  constexpr std::uint32_t coarse = 0x8001;
+  constexpr std::array pages{0x00100ff2U, 0x00101ff2U, 0x00102552U};
+  constexpr std::uint32_t user_status = 0xd0;
+  constexpr std::uint32_t counter_status = 0x200000d0;
+  fixture::Program code(start);
+  code.word(fixture::data(4, false, 1, 1, true, 1));
+  code.word(fixture::data(2, true, 2, 2, true, 1));
+  code.word(fixture::branch(code.pc(), {.address = start}, 1));
+  fixture::Program handler(12);
+  handler.word(fixture::data(13, false, 7, 0, true, 9));
+  fixture::MmuMachine machine({{.program = code, .modes = {fixture::user_mode}},
+                               {.program = handler, .modes = {fixture::abort_mode}}},
+                              {12});
+  machine.context.domains = 5;
+  machine.first(0, coarse);
+  for (std::size_t index = 0; index < pages.size(); ++index) {
+    fixture::put(std::span(machine.pages).subspan(index * 4, 4), pages[index]);
+  }
+  machine.prepare();
+  auto registers = machine.core->registers();
+  registers.cpsr = user_status;
+  registers.r[2] = 2;
+  registers.r[15] = start;
+  machine.core->set_registers(registers);
+  const auto result = machine.core->run_until(5);
+  registers = machine.core->registers();
+  fixture::require(
+      result.execution == armv5::ExecutionState::ready &&
+          result.progress == armv5::Progress{.instructions = 2, .base_cycles = 5} &&
+          registers.r[1] == 1 && registers.r[2] == 1 && registers.r[7] == 0 &&
+          registers.r[15] == 12 && registers.r[14] == code.pc() &&
+          registers.spsr == counter_status && registers.system.instruction_fault_status == 15,
+      "a loop tail on the next code page faults before its branch, even with a whole-turn budget");
+}
+
+void fetch_permission_transition() {
+  constexpr std::uint32_t protected_section = 0x00100412;
+  constexpr std::uint32_t write_domains = 0xee030f10;
+  constexpr std::uint32_t enter_user = 0xe121f001;
+  constexpr std::uint32_t client_domains = 5;
+  constexpr std::uint32_t user_status = 0xd0;
+  constexpr std::uint32_t transition_entry = 0x1008;
+  constexpr std::uint32_t abort_link = 0x1010;
+  fixture::Program code(0x1000);
+  code.word(fixture::data(13, false, 2, 0, true, 1));
+  code.word(write_domains);
+  code.word(enter_user);
+  code.word(fixture::data(13, false, 3, 0, true, 9));
+  fixture::Program handler(12);
+  handler.word(fixture::data(13, false, 7, 0, true, 7));
+  fixture::MmuMachine machine(
+      {{.program = code, .modes = {fixture::supervisor_mode, fixture::user_mode}},
+       {.program = handler, .modes = {fixture::abort_mode}}},
+      {12});
+  machine.first(0, protected_section);
+  machine.entries.push_back(transition_entry);
+  auto denied = machine.mapping();
+  denied.domains = client_domains;
+  const std::array variants{
+      armv5::CodeVariant{.id = 0,
+                         .spans = machine.spans,
+                         .entries = machine.entries,
+                         .mapping = machine.mapping()},
+      armv5::CodeVariant{
+          .id = 1, .spans = machine.spans, .entries = machine.entries, .mapping = denied}};
+  const std::array transitions{armv5::CodeTransition{
+      .source_variant = 0, .destination_variant = 1, .address = transition_entry}};
+  const armv5::CodeImage image{.identity = "authored-fetch-permission-transition",
+                               .variants = variants,
+                               .layouts = {},
+                               .transitions = transitions,
+                               .interrupt_vectors = machine.vectors};
+  const auto native = armv5::Core::compile(image);
+  auto registers = machine.core->registers();
+  registers.system.mapping = machine.mapping();
+  registers.r[0] = client_domains;
+  registers.r[1] = user_status;
+  registers.r[15] = code.address();
+  machine.core->set_registers(registers);
+  (void)machine.core->install(native, 0);
+  (void)machine.core->run(1);
+  fixture::require(
+      machine.core->run(1).execution == armv5::ExecutionState::transfer,
+      "a domain change leaves the executable source regime through a declared transition");
+  (void)machine.core->install(native, 1);
+  const auto result = machine.core->run_until(6);
+  registers = machine.core->registers();
+  fixture::require(
+      result.execution == armv5::ExecutionState::ready && registers.r[2] == 1 &&
+          registers.r[3] == 0 && registers.r[7] == 0 && registers.r[15] == 12 &&
+          registers.r[14] == abort_link && registers.spsr == user_status &&
+          registers.system.instruction_fault_status == 13 &&
+          machine.core->state().progress == armv5::Progress{.instructions = 3, .base_cycles = 8},
+      "execute permission lost between units causes a precise next-instruction Prefetch Abort");
+}
+
+void fetch_backing_hole() {
+  fixture::Program code(0x1000);
+  code.word(fixture::data(13, false, 0, 0, true, 1));
+  code.word(fixture::branch(code.pc(), {.address = target_address}));
+  fixture::Program handler(12);
+  handler.word(fixture::data(13, false, 7, 0, true, 9));
+  fixture::MmuMachine machine({{.program = code, .modes = {fixture::supervisor_mode}},
+                               {.program = handler, .modes = {fixture::abort_mode}}},
+                              {12});
+  machine.prepare();
+  const auto result = machine.core->run_until(5);
+  const auto registers = machine.core->registers();
+  fixture::require(result.execution == armv5::ExecutionState::ready &&
+                       result.progress == armv5::Progress{.instructions = 2, .base_cycles = 7} &&
+                       registers.r[0] == 1 && registers.r[7] == 0 && registers.r[15] == 12 &&
+                       registers.r[14] == target_address + 4 && registers.spsr == initial_cpsr &&
+                       registers.system.instruction_fault_status == 8,
+                   "a cached declared fetch cannot admit an undeclared backing hole on its page");
+}
+
+void translation_replacement(bool big) {
+  constexpr std::uint32_t count = 64;
+  constexpr std::uint32_t first_virtual = 0x02000000;
+  constexpr std::uint32_t stride = 0x100400;
+  constexpr std::uint32_t old_section = 0x00200c32;
+  constexpr std::uint32_t add_stride = 0xe0800005;
+  fixture::Program code(0x1000, big);
+  code.word(fixture::transfer(true, false, 1, 0, 0));
+  code.word(add_stride);
+  code.word(fixture::data(2, true, 2, 2, true, 1));
+  code.word(fixture::branch(code.pc(), {.address = code.address()}, 1));
+  code.word(fixture::transfer(true, false, 3, 4, 0));
+  fixture::MmuMachine machine({{.program = code, .modes = {fixture::supervisor_mode}}}, {}, big);
+  for (unsigned index = 0; index < count; ++index) {
+    machine.first(32 + index, old_section);
+    fixture::put(std::span(machine.data).subspan(std::size_t(index) * 1024, 4), old_value, big);
+  }
+  fixture::put(std::span(machine.alternate).first(4), new_value, big);
+  machine.prepare();
+  auto registers = machine.core->registers();
+  registers.r[0] = first_virtual;
+  registers.r[2] = count;
+  registers.r[4] = first_virtual;
+  registers.r[5] = stride;
+  machine.core->set_registers(registers);
+  const auto data = machine.data;
+  const auto alternate = machine.alternate;
+  (void)machine.core->run(1);
+  machine.first(32, new_section);
+  const auto result = machine.core->run(std::uint64_t{count} * 4);
+  registers.r[0] += count * stride;
+  registers.r[1] = old_value;
+  registers.r[2] = 0;
+  registers.r[3] = new_value;
+  registers.r[15] = code.pc();
+  constexpr std::uint32_t completed_flags = 0x60000000;
+  registers.cpsr |= completed_flags;
+  fixture::require(
+      result.execution == armv5::ExecutionState::ready && machine.core->registers() == registers &&
+          machine.data == data && machine.alternate == alternate &&
+          machine.core->state().progress ==
+              armv5::Progress{.instructions = (count * 4) + 1, .base_cycles = (count * 6) - 1},
+      "translation reuse cannot retain an entry evicted by the unified TLB");
+}
+
 } // namespace
 
 void mmu_lifecycle() {
+  loop_tail_fetch_abort();
+  fetch_permission_transition();
+  fetch_backing_hole();
+  translation_replacement(false);
+  translation_replacement(true);
   multiple_callback_yield();
   for (const bool partial : {false, true}) {
     for (const bool declared : {false, true}) { code_alias(partial, declared); }

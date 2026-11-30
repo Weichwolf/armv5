@@ -39,6 +39,7 @@ struct Mmu {
   std::array<Entry, 64> normal{};
   std::array<Entry, 8> locked{};
   unsigned victim = 0;
+  std::uint64_t generation = 0;
 
   [[nodiscard]] static std::uint32_t modified(const Registers::System::Mapping &mapping,
                                               std::uint32_t address);
@@ -46,8 +47,14 @@ struct Mmu {
       Registers::System &system, std::uint32_t address, Access access, Read read, void *context);
   void invalidate(bool single, std::uint32_t mva);
 
-private:
   [[nodiscard]] const Entry *find(std::uint32_t mva) const;
+
+  [[nodiscard]] static Translation permissions(const Registers::System &system,
+                                               const Entry &entry,
+                                               std::uint32_t mva,
+                                               Access access);
+
+private:
   void insert(const Entry &entry, Registers::System &system);
 
   struct Walk {
@@ -57,9 +64,5 @@ private:
 
   [[nodiscard]] static Walk
   walk(const Registers::System &system, std::uint32_t mva, Read read, void *context);
-  [[nodiscard]] static Translation permissions(const Registers::System &system,
-                                               const Entry &entry,
-                                               std::uint32_t mva,
-                                               Access access);
 };
 } // namespace armv5::detail
