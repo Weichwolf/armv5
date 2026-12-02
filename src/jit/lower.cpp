@@ -12,6 +12,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/BinaryFormat/Dwarf.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
@@ -588,16 +589,42 @@ void Lowering::transfer(Values values,
     return;
   }
   values.r[15] = target;
+  if (indirect_transfer_.block == nullptr) {
+    indirect_transfer_ = join("indirect.transfer");
+    llvm::IRBuilder<> builder(indirect_transfer_.block);
+    indirect_origin_ = builder.CreatePHI(ir_.getInt32Ty(), 2);
+  }
+  // A checked source cannot take the fast path to any forward target.
+  const auto origin = admitted_path_ ? emitting_pc_ : std::numeric_limits<std::uint32_t>::max();
+  indirect_origin_->addIncoming(c32(origin), ir_.GetInsertBlock());
+  jump(indirect_transfer_, values);
+}
+
+void Lowering::emit_indirect_transfer() {
+  if (indirect_transfer_.block == nullptr) { return; }
+  ir_.SetInsertPoint(indirect_transfer_.block);
+  const auto &values = indirect_transfer_.values;
+  auto *target = values.r[15];
   auto *unknown = block("undeclared.target");
   auto *dispatch = ir_.CreateSwitch(target, unknown, unsigned(code_.size()));
-  for (auto &index : code_) {
+  for (const auto &instruction : code_) {
     auto *case_block = block("indirect.target");
-    dispatch->addCase(ir_.getInt32(index.pc), case_block);
+    dispatch->addCase(ir_.getInt32(instruction.pc), case_block);
     ir_.SetInsertPoint(case_block);
-    if (index.continuation_only) {
+    const auto head = heads_.find(instruction.pc);
+    if (instruction.continuation_only) {
       exit(values, Signal::unsupported, target);
+    } else if (head != heads_.end()) {
+      auto &destination = blocks_[head->second];
+      auto arrived = values;
+      arrived.r[15] = c32(instruction.pc);
+      incoming(destination.admitted, arrived, case_block);
+      incoming(destination.head, arrived, case_block);
+      ir_.CreateCondBr(ir_.CreateICmpULT(indirect_origin_, arrived.r[15]),
+                       destination.admitted.block,
+                       destination.head.block);
     } else {
-      edge(values, index.pc);
+      edge(values, instruction.pc);
     }
   }
   std::set<std::uint32_t> destinations;
@@ -1023,6 +1050,10 @@ void Lowering::emit() {
   exit(absent, Signal::unprepared, absent.r[15]);
   for (auto &body : blocks_) { emit_block(body); }
   for (std::size_t index = 0; index < code_.size(); ++index) { emit_tail(index); }
+  ir_.SetCurrentDebugLocation({});
+  emit_indirect_transfer();
+  emit_cold_transfer(owner_transfer_, Signal::redispatch);
+  emit_cold_transfer(yielded_transfer_, Signal::yielded);
   ir_.SetInsertPoint(exit_.block);
   materialize(exit_.values);
   store(exit_signal_, offsetof(Runtime, signal));

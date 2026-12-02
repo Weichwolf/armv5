@@ -142,7 +142,12 @@ private:
   void analyze_calls();
   bool inline_call(const Instruction &instruction, Values values);
   void return_transfer(Values values, bool exchange);
-  void cold_transfer(Values values, llvm::Value *target, Signal prepared = Signal::redispatch);
+  void
+  cold_transfer(Values values, llvm::Value *target, Signal prepared_signal = Signal::redispatch);
+  void emit_cold_transfer(const Join &entry, Signal prepared_signal);
+  void emit_indirect_transfer();
+  Join owner_transfer_, yielded_transfer_, indirect_transfer_;
+  llvm::PHINode *indirect_origin_ = nullptr;
 
   llvm::Value *c32(std::uint32_t value);
   llvm::Value *c64(std::uint64_t value);
