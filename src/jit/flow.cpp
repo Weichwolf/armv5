@@ -79,6 +79,18 @@ void Lowering::return_transfer(Values values, bool exchange) {
 
 void Lowering::cold_transfer(Values values, llvm::Value *target, Signal prepared_signal) {
   values.r[15] = target;
+  auto &destination = prepared_signal == Signal::yielded ? yielded_transfer_ : owner_transfer_;
+  if (destination.block == nullptr) { destination = join("cold.transfer"); }
+  jump(destination, observable_values(values));
+}
+
+void Lowering::emit_cold_transfer(const Join &entry, Signal prepared_signal) {
+  if (entry.block == nullptr) { return; }
+  // Every cold transfer in this unit has the same target classification.
+  // Join incoming architectural state before emitting the address switch.
+  ir_.SetInsertPoint(entry.block);
+  const auto &values = entry.values;
+  auto *target = values.r[15];
   auto *missing = block("unexpected.return.missing");
   auto *prepared = block("unexpected.return.prepared");
   auto *invalid = block("unexpected.return.invalid");

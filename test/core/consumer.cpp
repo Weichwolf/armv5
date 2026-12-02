@@ -4,15 +4,19 @@
 #include "armv5/core.hpp"
 #include "support/isa.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
 #include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Support/Casting.h>
 #include <llvm/Support/Error.h>
 #include <llvm/Support/MemoryBufferRef.h>
 #include <llvm/Support/TargetSelect.h>
@@ -97,9 +101,40 @@ void cached_binding(bool thumb) {
                    "consumer-linked IR callback or bound native lifetime");
 }
 
+void shared_indirect_targets() {
+  constexpr unsigned targets = 64;
+  fixture::Program program;
+  for (unsigned i = 0; i < targets; ++i) {
+    program.word(fixture::transfer(true, false, 15, 1, 0)); // LDR PC, [R1]
+  }
+  fixture::Machine machine(program);
+  const auto image = machine.image(false);
+  using Mapping = armv5::Registers::System::Mapping;
+  machine.variants.front().mapping =
+      Mapping{.control = Mapping::reset_control | 1, .translation_table = 0x4000, .domains = 3};
+  const auto semantic = armv5::Core::lower(image);
+  llvm::LLVMContext context;
+  const auto bytes = semantic.bitcode();
+  const llvm::StringRef bitcode(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+  const auto module =
+      checked(llvm::parseBitcodeFile(llvm::MemoryBufferRef(bitcode, "targets"), context));
+  for (const auto &name : semantic.exports()) {
+    const auto *function = module->getFunction(name);
+    fixture::require(function != nullptr, "missing exported transfer fixture");
+    const auto dispatches = std::ranges::count_if(*function, [](const llvm::BasicBlock &block) {
+      const auto *jump = llvm::dyn_cast<llvm::SwitchInst>(block.getTerminator());
+      return jump != nullptr && jump->getNumCases() >= targets;
+    });
+    // One entry switch and at most one per indirect transfer outcome.
+    fixture::require(dispatches >= 2 && dispatches <= 4,
+                     "indirect sites duplicate a unit-wide target table");
+  }
+}
+
 } // namespace
 
 void consumer_binding() {
   cached_binding(false);
   cached_binding(true);
+  shared_indirect_targets();
 }
