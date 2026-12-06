@@ -271,6 +271,95 @@ void abort_after_code_write() {
                    "partial-store revocation keeps changed-code address and entered abort state");
 }
 
+void partitioned_irq_return(bool thumb) {
+  constexpr std::uint32_t entry = 0x1000;
+  constexpr std::uint32_t handler_entry = 0x2000;
+  constexpr std::uint32_t system_mode = 0x1f;
+  constexpr std::uint32_t thumb_state = 1U << 5;
+  constexpr std::uint32_t foreground = 1;
+  constexpr std::uint32_t interrupt = 2;
+  constexpr std::uint32_t result = 57;
+  fixture::Program program(entry);
+  fixture::Program vector(irq_vector_address);
+  fixture::Program handler(handler_entry);
+  if (thumb) {
+    constexpr std::uint16_t movs_r0_57 = 0x2039;
+    constexpr std::uint16_t branch_to_self = 0xe7fe;
+    program.half(movs_r0_57);
+    program.half(branch_to_self);
+  } else {
+    program.word(fixture::data(13, false, 0, 0, true, result));
+    program.word(fixture::branch(program.pc(), {.address = program.pc()}));
+  }
+  vector.word(fixture::branch(irq_vector_address, {.address = handler_entry}));
+  handler.word(return_interrupt);
+  constexpr std::array system_modes{system_mode};
+  constexpr std::array irq_modes{irq_mode};
+  const std::array foreground_spans{
+      armv5::CodeSpan{.address = entry,
+                      .bytes = program.bytes(),
+                      .processor_modes = system_modes,
+                      .instruction_set = thumb ? armv5::CodeSpan::InstructionSet::thumb
+                                               : armv5::CodeSpan::InstructionSet::arm},
+      armv5::CodeSpan{
+          .address = irq_vector_address, .bytes = vector.bytes(), .processor_modes = irq_modes}};
+  // The handler variant has a System ARM unit and no System Thumb unit.
+  const std::array handler_spans{
+      armv5::CodeSpan{
+          .address = handler_entry, .bytes = handler.bytes(), .processor_modes = irq_modes},
+      armv5::CodeSpan{
+          .address = irq_vector_address, .bytes = vector.bytes(), .processor_modes = system_modes}};
+  constexpr std::array foreground_entries{entry};
+  constexpr std::array handler_entries{handler_entry};
+  const std::array variants{
+      armv5::CodeVariant{
+          .id = foreground, .spans = foreground_spans, .entries = foreground_entries},
+      armv5::CodeVariant{.id = interrupt, .spans = handler_spans, .entries = handler_entries}};
+  constexpr std::array transitions{
+      armv5::CodeTransition{
+          .source_variant = foreground, .destination_variant = interrupt, .address = handler_entry},
+      armv5::CodeTransition{
+          .source_variant = interrupt, .destination_variant = foreground, .address = entry}};
+  constexpr std::array vectors{irq_vector_address};
+  const auto image = armv5::Core::compile({.identity = "authored-irq-variant-return",
+                                           .variants = variants,
+                                           .layouts = {},
+                                           .transitions = transitions,
+                                           .interrupt_vectors = vectors});
+  auto vector_ram = vector.bytes();
+  auto program_ram = program.bytes();
+  auto handler_ram = handler.bytes();
+  const std::array regions{
+      armv5::Memory::Region{.address = irq_vector_address, .bytes = vector_ram, .executable = true},
+      armv5::Memory::Region{.address = entry, .bytes = program_ram, .executable = true},
+      armv5::Memory::Region{.address = handler_entry, .bytes = handler_ram, .executable = true}};
+  armv5::Core core({.regions = regions});
+  core.reset(entry);
+  auto registers = core.registers();
+  registers.cpsr = initial_system_status | (thumb ? thumb_state : 0U);
+  core.set_registers(registers);
+  (void)core.install(image, foreground);
+  core.interrupt(irq);
+  fixture::require(core.run(1).execution == armv5::ExecutionState::transfer &&
+                       core.state().transition == transitions.front(),
+                   "IRQ vector did not transfer to its handler variant");
+  (void)core.install(image, interrupt);
+  const auto saved = core.save();
+  for (const auto budget : {1U, 2U}) {
+    core.restore(saved);
+    const auto returned = core.run(budget);
+    fixture::require(
+        returned.execution == armv5::ExecutionState::transfer &&
+            returned.progress == armv5::Progress{.instructions = 1, .base_cycles = 3} &&
+            core.state().transition == transitions.back() && core.registers().r[15] == entry &&
+            core.registers().cpsr == registers.cpsr,
+        "IRQ return did not select its declared foreground variant after restoring CPSR");
+  }
+  (void)core.install(image, foreground);
+  fixture::require(core.run(1).progress.instructions == 1 && core.registers().r[0] == result,
+                   "Interrupted instruction did not resume in the restored state");
+}
+
 }
 
 void interrupts() {
@@ -278,4 +367,6 @@ void interrupts() {
   synchronous_entry();
   data_aborts();
   abort_after_code_write();
+  partitioned_irq_return(false);
+  partitioned_irq_return(true);
 }

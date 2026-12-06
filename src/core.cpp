@@ -217,16 +217,32 @@ struct Core::Impl {
     runtime.cpsr = status;
   }
 
-  [[nodiscard]] bool declared_vector(std::uint32_t vector, std::uint32_t mode) const {
-    if (!binding || mode_entries[mode] == nullptr) { return false; }
-    const auto &image = *binding->image;
-    if (std::ranges::find(image.vectors, vector) == image.vectors.end()) { return false; }
-    return std::ranges::any_of(image.variants[variant_index].spans,
-                               [vector, mode](const detail::Span &span) {
-                                 return !span.thumb && vector >= span.address &&
-                                        vector - span.address < span.bytes.size() &&
+  [[nodiscard]] bool declared_address(std::uint32_t address, std::uint32_t mode, bool thumb) const {
+    if (!binding || mode_entries[mode | (thumb ? thumb_bit : 0)] == nullptr) { return false; }
+    return std::ranges::any_of(binding->image->variants[variant_index].spans,
+                               [address, mode, thumb](const detail::Span &span) {
+                                 return span.thumb == thumb && address >= span.address &&
+                                        address - span.address < span.bytes.size() &&
                                         std::ranges::find(span.modes, mode) != span.modes.end();
                                });
+  }
+
+  [[nodiscard]] bool declared_vector(std::uint32_t vector, std::uint32_t mode) const {
+    return declared_address(vector, mode, false) &&
+           std::ranges::find(binding->image->vectors, vector) != binding->image->vectors.end();
+  }
+
+  [[nodiscard]] detail::Signal exception_continuation(detail::Signal ordinary) const {
+    const auto &transitions = binding->image->transitions;
+    if (!std::ranges::any_of(transitions, [this](const CodeTransition &transition) {
+          return transition_matches(transition);
+        })) {
+      return ordinary;
+    }
+    const auto status = runtime.cpsr;
+    return declared_address(runtime.r[15], status & mode_bits, (status & thumb_bit) != 0)
+               ? ordinary
+               : detail::Signal::transfer;
   }
 
   struct Exception {
@@ -268,9 +284,11 @@ struct Core::Impl {
       runtime.r[15] &= mask;
       // A state-changing branch validates its destination even at a run bound.
       // Exception returns may resume the second half of a Thumb BL pair.
-      runtime.signal = static_cast<std::uint32_t>(
-          signal == detail::Signal::exchange ? detail::Signal::exchange : detail::Signal::none);
-      return true;
+      auto next =
+          signal == detail::Signal::exchange ? detail::Signal::exchange : detail::Signal::none;
+      if (signal == detail::Signal::exception_return) { next = exception_continuation(next); }
+      runtime.signal = static_cast<std::uint32_t>(next);
+      return next != detail::Signal::transfer;
     }
     switch (signal) {
       case detail::Signal::yielded_exchange: {
@@ -300,7 +318,8 @@ struct Core::Impl {
       case detail::Signal::yielded_exception_return:
         change_status(runtime.address);
         runtime.r[15] &= (runtime.cpsr & thumb_bit) != 0 ? ~std::uint32_t{1} : ~std::uint32_t{3};
-        runtime.signal = static_cast<std::uint32_t>(detail::Signal::yielded);
+        runtime.signal =
+            static_cast<std::uint32_t>(exception_continuation(detail::Signal::yielded));
         return false;
       case detail::Signal::mapping_change:
         clear_translations();
