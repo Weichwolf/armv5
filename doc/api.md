@@ -20,7 +20,10 @@ select disjoint mode/state contexts. `CodeSpan::processor_modes` declares the mo
 span executes; an empty list inherits `CompileOptions::processor_mode`. Shared
 code lists all its modes. Installation prebinds every declared unit. Control MSR
 and exception return leave the current unit and switch register banks before
-entering the prepared destination. Interworking exits change T and enter the
+entering the prepared destination. An exception return to a declared destination
+variant reports a transfer after restoring CPSR and the aligned PC when the
+active variant has no code for that address in the restored mode and state.
+Interworking exits change T and enter the
 prebound state unit. Execution never decodes or compiles a mode/state. Unsupported
 instructions and invalid forms refuse preparation with identity, byte PC and
 reason. Readable tables outside executable spans are never decoded as code.
