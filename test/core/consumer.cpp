@@ -11,6 +11,7 @@
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
 #include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
@@ -64,6 +65,15 @@ void cached_binding(bool thumb) {
           "consumer-cache"),
       *context));
   module->setDataLayout(engine->getDataLayout());
+  constexpr unsigned prefix_bits = 64;
+  for (const auto &name : cached.exports()) {
+    const auto *function = module->getFunction(name);
+    fixture::require(function != nullptr && function->hasPrefixData(),
+                     "cached native unit lacks readable entry prefix");
+    const auto *prefix = llvm::dyn_cast<llvm::ConstantInt>(function->getPrefixData());
+    fixture::require(prefix != nullptr && prefix->getBitWidth() == prefix_bits && prefix->isZero(),
+                     "cached native entry prefix differs");
+  }
   auto *callback = module->getFunction("consumer_read");
   fixture::require(callback != nullptr, "callback binding absent from semantic image");
   llvm::IRBuilder<> ir(llvm::BasicBlock::Create(*context, "linked.callback", callback));
