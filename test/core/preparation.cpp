@@ -144,6 +144,87 @@ struct Device {
   }
 };
 
+struct StoreDevice {
+  struct Access {
+    std::uint32_t address;
+    unsigned width;
+    std::uint32_t value;
+    bool operator==(const Access &) const = default;
+  };
+
+  std::array<Access, 4> accesses{};
+  std::size_t count{};
+
+  static bool
+  write(void *opaque, std::uint32_t address, unsigned width, std::uint32_t value) noexcept {
+    auto &self = *static_cast<StoreDevice *>(opaque);
+    if (self.count == self.accesses.size()) { return false; }
+    self.accesses[self.count++] = {.address = address, .width = width, .value = value};
+    return true;
+  }
+
+  static bool
+  swap(void *opaque, std::uint32_t address, unsigned width, std::uint32_t &value) noexcept {
+    constexpr std::uint32_t result = 0x654321ab;
+    const bool accepted = write(opaque, address, width, value);
+    value = result;
+    return accepted;
+  }
+};
+
+void callback_transfer_width(bool thumb, bool big, bool fixed) {
+  constexpr std::uint16_t thumb_strb_r1_r0 = 0x7001;
+  constexpr std::uint16_t thumb_strh_r1_r0_offset2 = 0x8041;
+  constexpr std::uint16_t thumb_str_r1_r0_offset4 = 0x6041;
+  constexpr std::uint16_t thumb_branch_to_self = 0xe7fe;
+  constexpr std::uint32_t arm_strb_r1_r0 = 0xe5c01000;
+  constexpr std::uint32_t arm_strh_r1_r0_offset2 = 0xe1c010b2;
+  constexpr std::uint32_t arm_str_r1_r0_offset4 = 0xe5801004;
+  constexpr std::uint32_t arm_swpb_r2_r1_r0 = 0xe1402091;
+  fixture::Program program(0x1000, big);
+  if (thumb) {
+    program.half(thumb_strb_r1_r0);
+    program.half(thumb_strh_r1_r0_offset2);
+    program.half(thumb_str_r1_r0_offset4);
+    program.half(thumb_branch_to_self);
+  } else {
+    program.word(arm_strb_r1_r0);
+    program.word(arm_strh_r1_r0_offset2);
+    program.word(arm_str_r1_r0_offset4);
+    program.word(arm_swpb_r2_r1_r0);
+    program.word(fixture::branch(program.pc(), {.address = program.pc()}));
+  }
+  StoreDevice device;
+  const armv5::Io io{.owner = &device, .write = StoreDevice::write, .swap = StoreDevice::swap};
+  fixture::Machine machine(program, 0x10000, io);
+  auto regs = machine.core->registers();
+  constexpr std::uint32_t device_address = 0xf0000010;
+  constexpr std::uint32_t source_word = 0x89abcdef;
+  constexpr auto thumb_state = 1U << 5;
+  if (thumb) {
+    machine.spans.front().instruction_set = armv5::CodeSpan::InstructionSet::thumb;
+    regs.cpsr |= thumb_state;
+  }
+  regs.r[0] = device_address;
+  regs.r[1] = source_word;
+  machine.registers(regs);
+  machine.prepare({.big_endian = big, .callbacks = {}}, fixed);
+  constexpr std::array expected{
+      StoreDevice::Access{.address = device_address, .width = 1, .value = 0xef},
+      StoreDevice::Access{.address = device_address + 2, .width = 2, .value = 0xcdef},
+      StoreDevice::Access{.address = device_address + 4, .width = 4, .value = source_word},
+      StoreDevice::Access{.address = device_address, .width = 1, .value = 0xef}};
+  const auto transfers = thumb ? 3U : 4U;
+  const auto result = machine.run(transfers);
+  fixture::require(result.progress.instructions == transfers && device.count == transfers &&
+                       std::ranges::equal(std::span(device.accesses).first(transfers),
+                                          std::span(expected).first(transfers)),
+                   "MMIO did not send a width-narrowed store or swap value");
+  constexpr std::uint32_t old_device_byte = 0xab;
+  fixture::require(thumb || machine.core->registers().r[2] == old_device_byte,
+                   "byte swap did not return the old byte zero-extended");
+}
+
 void callbacks_and_faults() {
   fixture::Program program;
   program.word(fixture::data(4, false, 1, 1, true, 1));
@@ -286,6 +367,11 @@ int main() {
     concurrent_preparation();
     bounds_and_snapshot();
     artifact_cache();
+    for (const bool thumb : {false, true}) {
+      for (const bool big : {false, true}) {
+        for (const bool fixed : {false, true}) { callback_transfer_width(thumb, big, fixed); }
+      }
+    }
     callbacks_and_faults();
     aliases_and_transitions();
     consumer_binding();

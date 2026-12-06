@@ -29,7 +29,9 @@ struct Memory {
 
 // Synchronous owner-thread callbacks; false is a fault. They must not throw or
 // reenter execution. Values use guest integer significance, independent of host
-// endian. Access widths are bytes (1, 2 or 4); atomic swap is one callback.
+// endian. Access widths are bytes (1, 2 or 4); only the low bits of that width
+// are significant. The core zero-extends store and swap operands before
+// delivery. An atomic swap is one callback.
 struct Io {
   void *owner = nullptr;
   bool (*read)(void *,
