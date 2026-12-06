@@ -83,6 +83,13 @@ bool overlaps(HostRange first, HostRange second) {
                                          : first.address - second.address < second.size;
 }
 
+std::uint32_t access_mask(unsigned width) noexcept {
+  constexpr unsigned word_bytes = sizeof(std::uint32_t);
+  constexpr unsigned bits_per_byte = std::numeric_limits<std::uint8_t>::digits;
+  return width == word_bytes ? std::numeric_limits<std::uint32_t>::max()
+                             : (1U << (width * bits_per_byte)) - 1;
+}
+
 std::uint32_t read_bytes(std::span<const std::byte> bytes, bool big_endian) {
   std::uint32_t value = 0;
   for (std::size_t index = 0; index < bytes.size(); ++index) {
@@ -497,7 +504,8 @@ struct Core::Impl {
     const auto address = request.address;
     const auto width = request.width;
     const auto operation = request.operation;
-    auto value = request.value;
+    const auto mask = access_mask(width);
+    auto value = request.value & mask;
     const auto replacement = request.replacement;
     bool accepted = false;
     bool present = false;
@@ -517,7 +525,7 @@ struct Core::Impl {
       present = callback != nullptr;
       accepted = present && callback(io.owner, address, width, value);
     }
-    if (accepted) { return value; }
+    if (accepted) { return value & mask; }
     runtime.signal = static_cast<std::uint32_t>(present ? detail::Signal::memory
                                                         : detail::Signal::external_abort);
     runtime.address = address;
@@ -552,9 +560,7 @@ struct Core::Impl {
     const auto old = operation != 1 || aliases_code ? read_bytes(bytes, big_endian) : 0;
     if (operation != 0) {
       write_bytes(bytes, value, big_endian);
-      const auto mask =
-          width == 4 ? std::numeric_limits<std::uint32_t>::max() : (1U << (width * 8)) - 1;
-      if (aliases_code && old != (value & mask)) {
+      if (aliases_code && old != (value & access_mask(width))) {
         if (!revoked) { revocation_address = address; }
         revoked = true;
         runtime.signal = static_cast<std::uint32_t>(detail::Signal::changed);

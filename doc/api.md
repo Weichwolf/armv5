@@ -353,6 +353,8 @@ Storage shared with other threads/cores requires consumer-owned synchronization
 or callbacks; the core owns no multi-core scheduler or peripheral model.
 
 Io callbacks run synchronously and do not throw. False is an explicit fault.
+Byte stores, halfword stores and byte swaps deliver zero-extended operands of
+the access width. The core uses the low bits of read and swap results.
 Callbacks may inspect the exact prefix and call `request_yield`; a yield completes
 the current ordinary instruction before returning, including a loaded PC, interworking
 or SPSR/banked-register restoration. Other mutations and execution reentry
