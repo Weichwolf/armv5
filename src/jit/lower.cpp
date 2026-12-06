@@ -313,6 +313,9 @@ Lowering::Lowering(Image &image,
       verified_fetch_(unit.verified),
       runtime_(function_->getArg(0)) {
   function_->addFnAttr(llvm::Attribute::NoUnwind);
+  // Clang's function sanitizer reads before an indirect call target, even
+  // when a native unit is linked at the beginning of an executable page.
+  function_->setPrefixData(ir_.getInt64(0));
   auto *file = debug.createFile("armv5-v" + std::to_string(variant.id), "");
   auto *type = debug.createSubroutineType(debug.getOrCreateTypeArray({}));
   auto *scope = debug.createFunction(file,
