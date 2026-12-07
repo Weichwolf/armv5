@@ -389,6 +389,149 @@ void partitioned_interrupt_return(bool thumb,
                    "Interrupted instruction did not resume in the restored state");
 }
 
+void expect_irq_return(armv5::Core &core,
+                       std::uint64_t bound,
+                       armv5::CodeTransition transition,
+                       const char *message) {
+  const auto returned = core.run(bound);
+  fixture::require(returned.execution == armv5::ExecutionState::transfer &&
+                       returned.progress == armv5::Progress{.instructions = 1, .base_cycles = 3} &&
+                       core.state().transition == transition,
+                   message);
+}
+
+auto nested_irq_handler() {
+  constexpr std::uint32_t save_spsr = 0xe14f4000;            // MRS R4,SPSR.
+  constexpr std::uint32_t save_lr = 0xe1a0500e;              // MOV R5,LR.
+  constexpr std::uint32_t select_inner_handler = 0xe1a07008; // MOV R7,R8.
+  constexpr std::uint32_t unmask_in_system = 0xe321f01f;     // MSR CPSR_c,#System.
+  constexpr std::uint32_t mask_in_irq = 0xe321f092;          // MSR CPSR_c,#IRQ | I.
+  constexpr std::uint32_t restore_spsr = 0xe16ff004;         // MSR SPSR_fsxc,R4.
+  constexpr std::uint32_t restore_lr = 0xe1a0e005;           // MOV LR,R5.
+  fixture::Program save;
+  save.word(save_spsr);
+  save.word(save_lr);
+  save.word(select_inner_handler);
+  save.word(unmask_in_system);
+  fixture::Program mask;
+  mask.word(mask_in_irq);
+  fixture::Program restore;
+  restore.word(restore_spsr);
+  restore.word(restore_lr);
+  restore.word(return_interrupt);
+  return std::array{save.bytes(), mask.bytes(), restore.bytes()};
+}
+
+void nested_irq_variant_return() {
+  constexpr std::uint32_t foreground = 1;
+  constexpr std::uint32_t outer = 2;
+  constexpr std::uint32_t inner = 3;
+  constexpr std::uint32_t foreground_entry = 0x1000;
+  constexpr std::uint32_t outer_entry = 0x2000;
+  constexpr std::uint32_t inner_entry = 0x3000;
+  constexpr std::uint32_t outer_resume = 0x2010;
+  constexpr std::uint32_t outer_epilogue = 0x2014;
+  constexpr std::uint32_t result = 57;
+  constexpr std::uint32_t branch_to_handler = 0xe12fff17; // BX R7.
+  constexpr std::array system_modes{fixture::system_mode};
+  constexpr std::array irq_modes{irq_mode};
+  fixture::Program vector(irq_vector_address);
+  vector.word(branch_to_handler);
+  fixture::Program program(foreground_entry);
+  program.word(fixture::data(13, false, 0, 0, true, result));
+  program.word(fixture::branch(program.pc(), {.address = program.pc()}));
+  fixture::Program nested(inner_entry);
+  nested.word(return_interrupt);
+  auto vector_ram = vector.bytes();
+  auto program_ram = program.bytes();
+  auto [prologue_ram, resume_ram, epilogue_ram] = nested_irq_handler();
+  auto nested_ram = nested.bytes();
+  const std::array regions{
+      armv5::Memory::Region{.address = vector.address(), .bytes = vector_ram, .executable = true},
+      armv5::Memory::Region{.address = program.address(), .bytes = program_ram, .executable = true},
+      armv5::Memory::Region{.address = outer_entry, .bytes = prologue_ram, .executable = true},
+      armv5::Memory::Region{.address = outer_resume, .bytes = resume_ram, .executable = true},
+      armv5::Memory::Region{.address = outer_epilogue, .bytes = epilogue_ram, .executable = true},
+      armv5::Memory::Region{.address = nested.address(), .bytes = nested_ram, .executable = true}};
+  const armv5::CodeSpan vector_span{
+      .address = vector.address(), .bytes = vector_ram, .processor_modes = irq_modes};
+  const std::array foreground_spans{vector_span,
+                                    armv5::CodeSpan{.address = program.address(),
+                                                    .bytes = program_ram,
+                                                    .processor_modes = system_modes}};
+  const std::array outer_spans{
+      vector_span,
+      armv5::CodeSpan{.address = outer_entry, .bytes = prologue_ram, .processor_modes = irq_modes},
+      armv5::CodeSpan{
+          .address = outer_resume, .bytes = resume_ram, .processor_modes = system_modes},
+      armv5::CodeSpan{
+          .address = outer_epilogue, .bytes = epilogue_ram, .processor_modes = irq_modes}};
+  const std::array inner_spans{armv5::CodeSpan{
+      .address = nested.address(), .bytes = nested_ram, .processor_modes = irq_modes}};
+  constexpr std::array foreground_entries{foreground_entry};
+  constexpr std::array outer_entries{outer_entry};
+  constexpr std::array inner_entries{inner_entry};
+  const std::array variants{
+      armv5::CodeVariant{
+          .id = foreground, .spans = foreground_spans, .entries = foreground_entries},
+      armv5::CodeVariant{.id = outer, .spans = outer_spans, .entries = outer_entries},
+      armv5::CodeVariant{.id = inner, .spans = inner_spans, .entries = inner_entries}};
+  constexpr std::array transitions{
+      armv5::CodeTransition{
+          .source_variant = foreground, .destination_variant = outer, .address = outer_entry},
+      armv5::CodeTransition{
+          .source_variant = outer, .destination_variant = inner, .address = inner_entry}};
+  constexpr std::array vectors{irq_vector_address};
+  const auto image = armv5::Core::compile({.identity = "authored-nested-irq-variants",
+                                           .variants = variants,
+                                           .layouts = {},
+                                           .transitions = transitions,
+                                           .interrupt_vectors = vectors});
+  armv5::Core core({.regions = regions});
+  core.reset(foreground_entry);
+  auto registers = core.registers();
+  registers.cpsr = initial_system_status;
+  registers.r[7] = outer_entry;
+  registers.r[8] = inner_entry;
+  core.set_registers(registers);
+  (void)core.install(image, foreground);
+  core.interrupt(irq);
+  fixture::require(core.run(1).execution == armv5::ExecutionState::transfer &&
+                       core.state().transition == transitions[0],
+                   "Outer IRQ did not enter its handler variant");
+  (void)core.install(image, outer);
+  fixture::require(core.run(4).progress.instructions == 4 && core.interrupt_ready(irq) &&
+                       core.registers().r[15] == outer_resume,
+                   "Outer IRQ did not save its state and unmask IRQ");
+  core.interrupt(irq);
+  fixture::require(core.run(1).execution == armv5::ExecutionState::transfer &&
+                       core.state().transition == transitions[1],
+                   "Nested IRQ did not enter its handler variant");
+  (void)core.install(image, inner);
+  const auto snapshot = core.save();
+  for (const auto bound : {1U, 2U}) {
+    core.restore(snapshot);
+    (void)core.install(image, inner);
+    expect_irq_return(
+        core,
+        bound,
+        {.source_variant = inner, .destination_variant = outer, .address = outer_resume},
+        "Nested IRQ did not resume the outer handler");
+    (void)core.install(image, outer);
+    fixture::require(core.run(3).progress.instructions == 3 &&
+                         core.registers().spsr == initial_system_status,
+                     "Outer IRQ did not restore its saved SPSR");
+    expect_irq_return(
+        core,
+        bound,
+        {.source_variant = outer, .destination_variant = foreground, .address = foreground_entry},
+        "Outer IRQ lost its continuation after the nested IRQ returned");
+    (void)core.install(image, foreground);
+    fixture::require(core.run(1).progress.instructions == 1 && core.registers().r[0] == result,
+                     "The original instruction did not run after nested IRQ returns");
+  }
+}
+
 }
 
 void interrupts() {
@@ -396,6 +539,7 @@ void interrupts() {
   synchronous_entry();
   data_aborts();
   abort_after_code_write();
+  nested_irq_variant_return();
   for (const auto request : {irq, fiq}) {
     for (const auto target : {InterruptContinuation::declared,
                               InterruptContinuation::interrupted,
