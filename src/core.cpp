@@ -19,6 +19,7 @@
 #include <ios>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -59,11 +60,21 @@ const PreparationReport &NativeImage::report() const {
   return impl_->report;
 }
 
+namespace {
+struct InterruptResume {
+  std::shared_ptr<const detail::Image> image;
+  std::uint32_t variant, address, status;
+};
+
+using InterruptResumes = std::array<std::optional<InterruptResume>, 2>;
+}
+
 struct Snapshot::Impl {
   State state;
   bool external_entry;
   std::string pending_image;
   detail::Mmu mmu;
+  InterruptResumes interrupt_resumes;
 };
 
 Snapshot::Snapshot(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
@@ -117,6 +128,7 @@ struct Core::Impl {
   detail::Escape escape;
   std::shared_ptr<const detail::Native> binding;
   std::size_t variant_index = 0;
+  InterruptResumes interrupt_resumes;
   std::uint32_t revocation_address = 0;
   std::array<detail::Entry, 64> mode_entries{}, verified_entries{};
   std::vector<detail::DirectRegion> direct;
@@ -232,17 +244,47 @@ struct Core::Impl {
            std::ranges::find(binding->image->vectors, vector) != binding->image->vectors.end();
   }
 
-  [[nodiscard]] detail::Signal exception_continuation(detail::Signal ordinary) const {
-    const auto &transitions = binding->image->transitions;
-    if (!std::ranges::any_of(transitions, [this](const CodeTransition &transition) {
-          return transition_matches(transition);
-        })) {
+  [[nodiscard]] std::optional<InterruptResume> interrupted_instruction() const {
+    const auto status = runtime.cpsr;
+    const auto address = runtime.r[15];
+    if (!declared_address(address, status & mode_bits, (status & thumb_bit) != 0)) { return {}; }
+    return InterruptResume{.image = binding->image,
+                           .variant = binding->image->variants[variant_index].id,
+                           .address = address,
+                           .status = status};
+  }
+
+  [[nodiscard]] std::optional<InterruptResume> take_interrupt_resume(std::uint32_t mode) {
+    if (mode == detail::irq_mode || mode == detail::fiq_mode) {
+      const auto bank = mode == detail::fiq_mode ? 1U : 0U;
+      return std::exchange(interrupt_resumes[bank], std::nullopt);
+    }
+    return {};
+  }
+
+  [[nodiscard]] detail::Signal exception_continuation(detail::Signal ordinary,
+                                                      std::uint32_t returning_mode) {
+    auto saved = take_interrupt_resume(returning_mode);
+    const auto status = runtime.cpsr;
+    if (declared_address(runtime.r[15], status & mode_bits, (status & thumb_bit) != 0)) {
       return ordinary;
     }
-    const auto status = runtime.cpsr;
-    return declared_address(runtime.r[15], status & mode_bits, (status & thumb_bit) != 0)
-               ? ordinary
-               : detail::Signal::transfer;
+    const auto &transitions = binding->image->transitions;
+    if (std::ranges::any_of(transitions, [this](const CodeTransition &transition) {
+          return transition_matches(transition);
+        })) {
+      return detail::Signal::transfer;
+    }
+    if (saved && !revoked && saved->status == status && saved->image->key == binding->image->key) {
+      const CodeTransition resume{.source_variant = binding->image->variants[variant_index].id,
+                                  .destination_variant = saved->variant,
+                                  .address = saved->address};
+      if (transition_matches(resume)) {
+        publish_transfer(resume);
+        return detail::Signal::none;
+      }
+    }
+    return ordinary;
   }
 
   struct Exception {
@@ -273,6 +315,7 @@ struct Core::Impl {
 
   bool internal_event() {
     const auto signal = static_cast<detail::Signal>(runtime.signal);
+    const auto returning_mode = runtime.cpsr & mode_bits;
     if (signal == detail::Signal::status || signal == detail::Signal::exception_return ||
         signal == detail::Signal::exchange) {
       if (signal == detail::Signal::exchange) {
@@ -286,9 +329,11 @@ struct Core::Impl {
       // Exception returns may resume the second half of a Thumb BL pair.
       auto next =
           signal == detail::Signal::exchange ? detail::Signal::exchange : detail::Signal::none;
-      if (signal == detail::Signal::exception_return) { next = exception_continuation(next); }
+      if (signal == detail::Signal::exception_return) {
+        next = exception_continuation(next, returning_mode);
+      }
       runtime.signal = static_cast<std::uint32_t>(next);
-      return next != detail::Signal::transfer;
+      return next != detail::Signal::transfer && !continuation.transition_pending;
     }
     switch (signal) {
       case detail::Signal::yielded_exchange: {
@@ -318,8 +363,8 @@ struct Core::Impl {
       case detail::Signal::yielded_exception_return:
         change_status(runtime.address);
         runtime.r[15] &= (runtime.cpsr & thumb_bit) != 0 ? ~std::uint32_t{1} : ~std::uint32_t{3};
-        runtime.signal =
-            static_cast<std::uint32_t>(exception_continuation(detail::Signal::yielded));
+        runtime.signal = static_cast<std::uint32_t>(
+            exception_continuation(detail::Signal::yielded, returning_mode));
         return false;
       case detail::Signal::mapping_change:
         clear_translations();
@@ -398,6 +443,7 @@ struct Core::Impl {
   void rebind(Memory memory) {
     stopped();
     binding.reset();
+    interrupt_resumes = {};
     clear_translations();
     direct.clear();
     code_ranges.clear();
@@ -1162,6 +1208,13 @@ struct Core::Impl {
            detail::same_mapping(runtime.system.mapping, destination->mapping);
   }
 
+  void publish_transfer(const CodeTransition &transition) {
+    pending_image = binding->image->key;
+    continuation.execution = ExecutionState::transfer;
+    continuation.transition_pending = true;
+    continuation.transition = transition;
+  }
+
   void finish() {
     if (continuation.execution == ExecutionState::fault) { return; }
     if (revoked && runtime.signal != static_cast<std::uint32_t>(detail::Signal::memory) &&
@@ -1183,10 +1236,7 @@ struct Core::Impl {
         runtime.signal == static_cast<std::uint32_t>(detail::Signal::transfer)) {
       for (const auto &transition : binding->image->transitions) {
         if (transition_matches(transition)) {
-          continuation.execution = ExecutionState::transfer;
-          continuation.transition_pending = true;
-          continuation.transition = transition;
-          pending_image = binding->image->key;
+          publish_transfer(transition);
           return;
         }
       }
@@ -1474,6 +1524,7 @@ void Core::set_registers(const Registers &registers) {
   if (!detail::valid_mode(registers.cpsr & mode_bits)) {
     throw std::invalid_argument("invalid processor mode");
   }
+  impl_->interrupt_resumes = {};
   impl_->save_bank(impl_->runtime.banks);
   impl_->runtime.r = registers.r;
   impl_->runtime.cpsr = registers.cpsr & ~jazelle_bit;
@@ -1502,8 +1553,11 @@ State Core::state() const {
 
 Snapshot Core::save() const {
   impl_->stopped();
-  return Snapshot(std::make_shared<Snapshot::Impl>(
-      impl_->inspect(), impl_->external_entry, impl_->pending_image, impl_->mmu));
+  return Snapshot(std::make_shared<Snapshot::Impl>(impl_->inspect(),
+                                                   impl_->external_entry,
+                                                   impl_->pending_image,
+                                                   impl_->mmu,
+                                                   impl_->interrupt_resumes));
 }
 
 void Core::restore(const Snapshot &snapshot) {
@@ -1532,6 +1586,7 @@ void Core::restore(const Snapshot &snapshot) {
   impl_->clear_translations();
   impl_->external_entry = snapshot.impl_->external_entry;
   impl_->pending_image = snapshot.impl_->pending_image;
+  impl_->interrupt_resumes = snapshot.impl_->interrupt_resumes;
   impl_->runtime.instructions = snapshot.impl_->state.progress.instructions;
   impl_->runtime.cycles = snapshot.impl_->state.progress.base_cycles;
   impl_->runtime.signal = static_cast<std::uint32_t>(detail::Signal::none);
@@ -1576,11 +1631,13 @@ void Core::interrupt(InterruptRequest request) {
   constexpr std::uint32_t irq_vector = 24;
   constexpr std::uint32_t fiq_vector = 28;
   const bool fast = request.kind == InterruptRequest::Kind::fiq;
+  auto resume = impl_->interrupted_instruction();
   if (impl_->exception({.vector = fast ? fiq_vector : irq_vector,
                         .mode = fast ? detail::fiq_mode : detail::irq_mode},
                        impl_->runtime.r[15] + 4,
                        fast,
                        true)) {
+    impl_->interrupt_resumes[fast ? 1U : 0U] = std::move(resume);
     impl_->continuation.execution = ExecutionState::ready;
   }
 }
@@ -1590,6 +1647,7 @@ void Core::reset(std::uint32_t vector) {
   if ((vector & 3) != 0) { throw std::invalid_argument("reset vector must be word aligned"); }
   impl_->continuation = {};
   impl_->pending_image.clear();
+  impl_->interrupt_resumes = {};
   impl_->runtime.r = {};
   impl_->runtime.r[15] = vector;
   impl_->runtime.cpsr = Registers::reset_cpsr;
