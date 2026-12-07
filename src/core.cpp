@@ -66,7 +66,7 @@ struct InterruptResume {
   std::uint32_t variant, address, status;
 };
 
-using InterruptResumes = std::array<std::optional<InterruptResume>, 2>;
+using InterruptResumes = std::array<std::vector<std::optional<InterruptResume>>, 2>;
 }
 
 struct Snapshot::Impl {
@@ -255,11 +255,12 @@ struct Core::Impl {
   }
 
   [[nodiscard]] std::optional<InterruptResume> take_interrupt_resume(std::uint32_t mode) {
-    if (mode == detail::irq_mode || mode == detail::fiq_mode) {
-      const auto bank = mode == detail::fiq_mode ? 1U : 0U;
-      return std::exchange(interrupt_resumes[bank], std::nullopt);
-    }
-    return {};
+    if (mode != detail::irq_mode && mode != detail::fiq_mode) { return {}; }
+    auto &resumes = interrupt_resumes[mode == detail::fiq_mode ? 1U : 0U];
+    if (resumes.empty()) { return {}; }
+    auto resume = std::move(resumes.back());
+    resumes.pop_back();
+    return resume;
   }
 
   [[nodiscard]] detail::Signal exception_continuation(detail::Signal ordinary,
@@ -1570,6 +1571,7 @@ void Core::restore(const Snapshot &snapshot) {
        tcm_size_bits) != 0) {
     throw std::invalid_argument("snapshot TCM geometry differs from the current memory profile");
   }
+  auto interrupt_resumes = snapshot.impl_->interrupt_resumes;
   impl_->continuation = snapshot.impl_->state;
   impl_->runtime.r = snapshot.impl_->state.registers.r;
   impl_->runtime.cpsr = snapshot.impl_->state.registers.cpsr;
@@ -1586,7 +1588,7 @@ void Core::restore(const Snapshot &snapshot) {
   impl_->clear_translations();
   impl_->external_entry = snapshot.impl_->external_entry;
   impl_->pending_image = snapshot.impl_->pending_image;
-  impl_->interrupt_resumes = snapshot.impl_->interrupt_resumes;
+  impl_->interrupt_resumes = std::move(interrupt_resumes);
   impl_->runtime.instructions = snapshot.impl_->state.progress.instructions;
   impl_->runtime.cycles = snapshot.impl_->state.progress.base_cycles;
   impl_->runtime.signal = static_cast<std::uint32_t>(detail::Signal::none);
@@ -1627,18 +1629,22 @@ bool Core::interrupt_ready(InterruptRequest request) const {
 void Core::interrupt(InterruptRequest request) {
   impl_->stopped();
   if (!interrupt_ready(request)) { return; }
-  resume_from_stop();
   constexpr std::uint32_t irq_vector = 24;
   constexpr std::uint32_t fiq_vector = 28;
   const bool fast = request.kind == InterruptRequest::Kind::fiq;
-  auto resume = impl_->interrupted_instruction();
+  // A handler can save its guest bank and unmask a nested interrupt of the same kind.
+  auto &resumes = impl_->interrupt_resumes[fast ? 1U : 0U];
+  resumes.emplace_back();
+  resume_from_stop();
+  resumes.back() = impl_->interrupted_instruction();
   if (impl_->exception({.vector = fast ? fiq_vector : irq_vector,
                         .mode = fast ? detail::fiq_mode : detail::irq_mode},
                        impl_->runtime.r[15] + 4,
                        fast,
                        true)) {
-    impl_->interrupt_resumes[fast ? 1U : 0U] = std::move(resume);
     impl_->continuation.execution = ExecutionState::ready;
+  } else {
+    resumes.pop_back();
   }
 }
 
