@@ -23,6 +23,12 @@ and exception return leave the current unit and switch register banks before
 entering the prepared destination. An exception return to a declared destination
 variant reports a transfer after restoring CPSR and the aligned PC when the
 active variant has no code for that address in the restored mode and state.
+An IRQ or FIQ also records its interrupted variant, address and CPSR. If the
+return restores that exact continuation in the same prepared image and mapping,
+the core can report a transfer to that previously installed variant. Explicit
+transitions retain precedence and the owner installs the reported destination.
+Snapshots retain the separate IRQ and FIQ records. Reset, memory rebinding and
+owner register replacement clear them.
 Interworking exits change T and enter the
 prebound state unit. Execution never decodes or compiles a mode/state. Unsupported
 instructions and invalid forms refuse preparation with identity, byte PC and
