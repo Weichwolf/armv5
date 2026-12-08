@@ -55,7 +55,17 @@ inputs. Each lowering owns its LLVM context; binding copies native metadata and
 retains the consumer's code lifetime. A four-thread public-interface test compares
 artifacts and bitcode against serial preparation and executes each bound image.
 The current semantic container has one bitcode module of independent mode/state
-functions; partitioned parallel native preparation remains to be qualified.
+functions.
+
+`Core::compile(CodeImage, CompileOptions, NativeBuilder)` delivers each
+independent unit as its own bitcode module. The builder can link and compile a
+unit before lowering the next one, so the core does not retain a whole-image
+LLVM module. The emitter receives a borrowed name and bitcode for the duration
+of the call. After the final unit, the builder resolves the declared exports and
+supplies the same lifetime and optional fault map as `Core::bind`. Installed
+images retain all cross-variant declarations. The consumer test crosses an
+ARM-to-Thumb variant transition at and before the execution bound. Parallel
+native preparation and artifact reuse with this overload remain to be qualified.
 
 `Core::install(native, variant)` validates actual executable bytes and declared
 memory permissions/layout. It changes no guest state or time. Failed installation

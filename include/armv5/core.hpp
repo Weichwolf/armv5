@@ -200,6 +200,15 @@ struct NativeSymbols {
   FaultMap fault_map{};
 };
 
+// Consumer-owned native preparation. The bitcode and name passed to emit are
+// valid only for that call. Finish supplies the complete native binding after
+// all units were emitted, with storage valid until compile returns.
+struct NativeBuilder {
+  void *owner = nullptr;
+  void (*emit)(void *owner, std::string_view name, std::span<const std::byte> bitcode) = nullptr;
+  NativeSymbols (*finish)(void *owner, std::span<const std::string> exports) = nullptr;
+};
+
 class NativeImage {
 public:
   [[nodiscard]] const PreparationReport &report() const;
@@ -244,6 +253,8 @@ public:
   [[nodiscard]] static NativeImage bind(const SemanticImage &image, const NativeSymbols &symbols);
   [[nodiscard]] static NativeImage compile(const CodeImage &image,
                                            const CompileOptions &options = {});
+  [[nodiscard]] static NativeImage
+  compile(const CodeImage &image, const CompileOptions &options, const NativeBuilder &builder);
   [[nodiscard]] PreparationReport install(const NativeImage &image, std::uint32_t variant);
 
   [[nodiscard]] Registers registers() const;

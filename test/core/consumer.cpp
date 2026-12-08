@@ -2,12 +2,15 @@
 #include "consumer.hpp"
 
 #include "armv5/core.hpp"
+#include "armv5/memory.hpp"
 #include "support/isa.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <llvm/Bitcode/BitcodeReader.h>
+#include <llvm/ExecutionEngine/Orc/IRCompileLayer.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
 #include <llvm/IR/BasicBlock.h>
@@ -22,7 +25,10 @@
 #include <llvm/Support/MemoryBufferRef.h>
 #include <llvm/Support/TargetSelect.h>
 #include <memory>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -30,6 +36,113 @@ namespace {
 template <class Value> Value checked(llvm::Expected<Value> result) {
   if (!result) { throw std::runtime_error(llvm::toString(result.takeError())); }
   return std::move(*result);
+}
+
+std::shared_ptr<llvm::orc::LLJIT> consumer_engine() {
+  fixture::require(!llvm::InitializeNativeTarget() && !llvm::InitializeNativeTargetAsmPrinter(),
+                   "consumer LLVM initialization");
+  return checked(llvm::orc::LLJITBuilder().create());
+}
+
+struct UnitBuilder {
+  std::shared_ptr<llvm::orc::LLJIT> engine{consumer_engine()};
+  std::vector<std::string> names;
+  std::vector<armv5::NativeSymbols::Symbol> symbols;
+
+  static void emit(void *owner, std::string_view name, std::span<const std::byte> bitcode) {
+    auto &self = *static_cast<UnitBuilder *>(owner);
+    llvm::LLVMContext context;
+    const llvm::StringRef bytes(reinterpret_cast<const char *>(bitcode.data()), bitcode.size());
+    auto module =
+        checked(llvm::parseBitcodeFile(llvm::MemoryBufferRef(bytes, "consumer-unit"), context));
+    fixture::require(std::ranges::count_if(*module,
+                                           [](const llvm::Function &function) {
+                                             return !function.isDeclaration() &&
+                                                    !function.hasLocalLinkage();
+                                           }) == 1 &&
+                         module->getFunction(name) != nullptr,
+                     "one native export per emitted unit");
+    module->setDataLayout(self.engine->getDataLayout());
+    auto &compiler = self.engine->getIRCompileLayer().getCompiler();
+    if (auto error = self.engine->addObjectFile(checked(compiler(*module)))) {
+      throw std::runtime_error(llvm::toString(std::move(error)));
+    }
+    self.names.emplace_back(name);
+  }
+
+  static armv5::NativeSymbols finish(void *owner, std::span<const std::string> exports) {
+    auto &self = *static_cast<UnitBuilder *>(owner);
+    fixture::require(exports.size() == 2 && std::ranges::equal(exports, self.names),
+                     "native binding receives both emitted exports in order");
+    for (const auto &name : exports) {
+      const auto address = checked(self.engine->lookup(name));
+      self.symbols.push_back(
+          {.name = name, .address = static_cast<std::uintptr_t>(address.getValue())});
+    }
+    return {.symbols = self.symbols, .lifetime = std::move(self.engine), .report = {}};
+  }
+};
+
+void partitioned_binding() {
+  constexpr std::uint32_t arm_entry = 0x1000;
+  constexpr std::uint32_t thumb_entry = 0x2000;
+  constexpr std::uint32_t thumb_bit = 0x20;
+  constexpr std::uint32_t bx_r1 = 0xe12fff11;
+  constexpr std::uint16_t value = 42;
+  constexpr std::uint16_t mov_r0_immediate = 0x2000 | value;
+  constexpr std::uint16_t thumb_loop = 0xe7fe;
+  fixture::Program arm(arm_entry);
+  fixture::Program thumb(thumb_entry);
+  arm.word(bx_r1);
+  thumb.half(mov_r0_immediate);
+  thumb.half(thumb_loop);
+  auto arm_bytes = arm.bytes();
+  auto thumb_bytes = thumb.bytes();
+  const std::array arm_code{
+      armv5::CodeSpan{.address = arm_entry, .bytes = arm_bytes, .processor_modes = {}}};
+  const std::array thumb_code{
+      armv5::CodeSpan{.address = thumb_entry,
+                      .bytes = thumb_bytes,
+                      .processor_modes = {},
+                      .instruction_set = armv5::CodeSpan::InstructionSet::thumb}};
+  const std::array arm_entries{arm_entry};
+  const std::array thumb_entries{thumb_entry};
+  const std::array variants{
+      armv5::CodeVariant{.spans = arm_code, .entries = arm_entries},
+      armv5::CodeVariant{.id = 1, .spans = thumb_code, .entries = thumb_entries}};
+  const std::array transitions{
+      armv5::CodeTransition{.destination_variant = 1, .address = thumb_entry}};
+  const armv5::CodeImage image{.identity = "partitioned-arm-thumb",
+                               .variants = variants,
+                               .layouts = {},
+                               .transitions = transitions,
+                               .interrupt_vectors = {}};
+  UnitBuilder builder;
+  const auto native = armv5::Core::compile(
+      image, {}, {.owner = &builder, .emit = UnitBuilder::emit, .finish = UnitBuilder::finish});
+  const std::array regions{
+      armv5::Memory::Region{.address = arm_entry, .bytes = arm_bytes, .executable = true},
+      armv5::Memory::Region{.address = thumb_entry, .bytes = thumb_bytes, .executable = true}};
+  for (const auto budget : {1U, 2U}) {
+    armv5::Core core({.regions = regions});
+    core.reset(arm_entry);
+    auto registers = core.registers();
+    registers.r[1] = thumb_entry | 1;
+    core.set_registers(registers);
+    (void)core.install(native, 0);
+    const auto branch = core.run(budget);
+    fixture::require(branch.execution == armv5::ExecutionState::transfer &&
+                         branch.progress.instructions == 1 &&
+                         core.state().transition == transitions.front() &&
+                         (core.registers().cpsr & thumb_bit) != 0,
+                     "partitioned ARM unit transfers to the declared Thumb unit");
+    (void)core.install(native, 1);
+    const auto move = core.run(1);
+    fixture::require(move.execution == armv5::ExecutionState::ready &&
+                         core.registers().r[0] == value &&
+                         core.registers().r[15] == thumb_entry + 2,
+                     "partitioned Thumb unit remains executable after consumer handoff");
+  }
 }
 
 void cached_binding(bool thumb) {
@@ -54,9 +167,7 @@ void cached_binding(bool thumb) {
   const auto declarations = machine.image();
   const auto lowered = armv5::Core::lower(declarations, options);
   const auto cached = armv5::Core::load(declarations, options, lowered.artifact());
-  fixture::require(!llvm::InitializeNativeTarget() && !llvm::InitializeNativeTargetAsmPrinter(),
-                   "consumer LLVM initialization");
-  auto engine = std::shared_ptr<llvm::orc::LLJIT>(checked(llvm::orc::LLJITBuilder().create()));
+  auto engine = consumer_engine();
   auto context = std::make_unique<llvm::LLVMContext>();
   const auto bytes = cached.bitcode();
   auto module = checked(llvm::parseBitcodeFile(
@@ -146,5 +257,6 @@ void shared_indirect_targets() {
 void consumer_binding() {
   cached_binding(false);
   cached_binding(true);
+  partitioned_binding();
   shared_indirect_targets();
 }

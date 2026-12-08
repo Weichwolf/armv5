@@ -49,6 +49,7 @@ struct Image {
 [[noreturn]] void refuse(std::string_view identity, std::uint32_t address, std::string_view reason);
 [[nodiscard]] Image describe(const CodeImage &input, const CompileOptions &options);
 void lower_llvm(Image &image);
+void lower_units(Image &image, const NativeBuilder &builder);
 void pack(Image &image, const CodeImage &input);
 [[nodiscard]] Image
 unpack(const CodeImage &input, const CompileOptions &options, std::span<const std::byte> artifact);
