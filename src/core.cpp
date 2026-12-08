@@ -229,14 +229,31 @@ struct Core::Impl {
     runtime.cpsr = status;
   }
 
+  [[nodiscard]] static bool declared_address(const detail::Variant &variant,
+                                             std::uint32_t address,
+                                             std::uint32_t mode,
+                                             bool thumb) {
+    return std::ranges::any_of(variant.spans, [address, mode, thumb](const detail::Span &span) {
+      return span.thumb == thumb && address >= span.address &&
+             address - span.address < span.bytes.size() &&
+             std::ranges::find(span.modes, mode) != span.modes.end();
+    });
+  }
+
   [[nodiscard]] bool declared_address(std::uint32_t address, std::uint32_t mode, bool thumb) const {
-    if (!binding || mode_entries[mode | (thumb ? thumb_bit : 0)] == nullptr) { return false; }
-    return std::ranges::any_of(binding->image->variants[variant_index].spans,
-                               [address, mode, thumb](const detail::Span &span) {
-                                 return span.thumb == thumb && address >= span.address &&
-                                        address - span.address < span.bytes.size() &&
-                                        std::ranges::find(span.modes, mode) != span.modes.end();
-                               });
+    return binding && mode_entries[mode | (thumb ? thumb_bit : 0)] != nullptr &&
+           declared_address(binding->image->variants[variant_index], address, mode, thumb);
+  }
+
+  [[nodiscard]] bool exchange_transfers_variant() const {
+    const auto mode = runtime.cpsr & mode_bits;
+    const bool thumb = (runtime.cpsr & thumb_bit) != 0;
+    const auto address = runtime.r[15];
+    if (declared_address(address, mode, thumb)) { return false; }
+    return std::ranges::any_of(binding->image->transitions, [&](const CodeTransition &transition) {
+      const auto *destination = transition_destination(transition);
+      return destination != nullptr && declared_address(*destination, address, mode, thumb);
+    });
   }
 
   [[nodiscard]] bool declared_vector(std::uint32_t vector, std::uint32_t mode) const {
@@ -314,6 +331,34 @@ struct Core::Impl {
     return true;
   }
 
+  void complete_yielded_exchange() {
+    runtime.cpsr = runtime.address;
+    runtime.r[15] &= (runtime.cpsr & thumb_bit) != 0 ? ~std::uint32_t{1} : ~std::uint32_t{3};
+    if (exchange_transfers_variant()) {
+      runtime.signal = static_cast<std::uint32_t>(detail::Signal::transfer);
+      return;
+    }
+    // Validate the new state/target exactly as an ordinary interworking
+    // branch does at a bound, without executing a destination instruction.
+    const auto entry = mode_entries[runtime.cpsr & (mode_bits | thumb_bit)];
+    if (entry == nullptr) {
+      runtime.signal = static_cast<std::uint32_t>(detail::Signal::unsupported);
+      runtime.address = runtime.r[15];
+      return;
+    }
+    const auto instruction_bound = runtime.instruction_bound;
+    const auto cycle_bound = runtime.cycle_bound;
+    runtime.instruction_bound = runtime.instructions;
+    runtime.cycle_bound = runtime.cycles;
+    runtime.signal = static_cast<std::uint32_t>(detail::Signal::exchange);
+    entry(&runtime);
+    runtime.instruction_bound = instruction_bound;
+    runtime.cycle_bound = cycle_bound;
+    if (runtime.signal == static_cast<std::uint32_t>(detail::Signal::none)) {
+      runtime.signal = static_cast<std::uint32_t>(detail::Signal::yielded);
+    }
+  }
+
   bool internal_event() {
     const auto signal = static_cast<detail::Signal>(runtime.signal);
     const auto returning_mode = runtime.cpsr & mode_bits;
@@ -332,35 +377,14 @@ struct Core::Impl {
           signal == detail::Signal::exchange ? detail::Signal::exchange : detail::Signal::none;
       if (signal == detail::Signal::exception_return) {
         next = exception_continuation(next, returning_mode);
+      } else if (signal == detail::Signal::exchange && exchange_transfers_variant()) {
+        next = detail::Signal::transfer;
       }
       runtime.signal = static_cast<std::uint32_t>(next);
       return next != detail::Signal::transfer && !continuation.transition_pending;
     }
     switch (signal) {
-      case detail::Signal::yielded_exchange: {
-        runtime.cpsr = runtime.address;
-        runtime.r[15] &= (runtime.cpsr & thumb_bit) != 0 ? ~std::uint32_t{1} : ~std::uint32_t{3};
-        // Validate the new state/target exactly as an ordinary interworking
-        // branch does at a bound, without executing a destination instruction.
-        const auto entry = mode_entries[runtime.cpsr & (mode_bits | thumb_bit)];
-        if (entry == nullptr) {
-          runtime.signal = static_cast<std::uint32_t>(detail::Signal::unsupported);
-          runtime.address = runtime.r[15];
-          return false;
-        }
-        const auto instruction_bound = runtime.instruction_bound;
-        const auto cycle_bound = runtime.cycle_bound;
-        runtime.instruction_bound = runtime.instructions;
-        runtime.cycle_bound = runtime.cycles;
-        runtime.signal = static_cast<std::uint32_t>(detail::Signal::exchange);
-        entry(&runtime);
-        runtime.instruction_bound = instruction_bound;
-        runtime.cycle_bound = cycle_bound;
-        if (runtime.signal == static_cast<std::uint32_t>(detail::Signal::none)) {
-          runtime.signal = static_cast<std::uint32_t>(detail::Signal::yielded);
-        }
-        return false;
-      }
+      case detail::Signal::yielded_exchange: complete_yielded_exchange(); return false;
       case detail::Signal::yielded_exception_return:
         change_status(runtime.address);
         runtime.r[15] &= (runtime.cpsr & thumb_bit) != 0 ? ~std::uint32_t{1} : ~std::uint32_t{3};
@@ -1198,15 +1222,22 @@ struct Core::Impl {
         .kind = kind, .address = address, .identity = identity, .reason = std::move(reason)};
   }
 
-  [[nodiscard]] bool transition_matches(const CodeTransition &transition) const {
+  [[nodiscard]] const detail::Variant *
+  transition_destination(const CodeTransition &transition) const {
     if (transition.source_variant != binding->image->variants[variant_index].id ||
         transition.address != runtime.r[15]) {
-      return false;
+      return nullptr;
     }
     const auto destination = std::ranges::find(
         binding->image->variants, transition.destination_variant, &detail::Variant::id);
     return destination != binding->image->variants.end() &&
-           detail::same_mapping(runtime.system.mapping, destination->mapping);
+                   detail::same_mapping(runtime.system.mapping, destination->mapping)
+               ? &*destination
+               : nullptr;
+  }
+
+  [[nodiscard]] bool transition_matches(const CodeTransition &transition) const {
+    return transition_destination(transition) != nullptr;
   }
 
   void publish_transfer(const CodeTransition &transition) {
@@ -1456,6 +1487,22 @@ NativeImage Core::compile(const CodeImage &image, const CompileOptions &options)
   try {
     static_cast<detail::Native &>(*result) = detail::native_compile(semantic.impl_);
   } catch (const std::runtime_error &error) { detail::refuse(image.identity, 0, error.what()); }
+  result->report.seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  return NativeImage(std::move(result));
+}
+
+NativeImage
+Core::compile(const CodeImage &image, const CompileOptions &options, const NativeBuilder &builder) {
+  if (builder.emit == nullptr || builder.finish == nullptr) {
+    detail::refuse(image.identity, 0, "incomplete native builder");
+  }
+  const auto start = std::chrono::steady_clock::now();
+  auto lowered = std::make_shared<detail::Image>(detail::describe(image, options));
+  detail::lower_units(*lowered, builder);
+  const auto symbols = builder.finish(builder.owner, lowered->exports);
+  auto result = std::make_shared<NativeImage::Impl>();
+  static_cast<detail::Native &>(*result) = detail::native_bind(std::move(lowered), symbols);
   result->report.seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   return NativeImage(std::move(result));
