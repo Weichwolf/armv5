@@ -854,43 +854,7 @@ bool Lowering::emit_event(const Instruction &instruction,
   return false;
 }
 
-void Lowering::emit_instruction(const Instruction &instruction, Values &values) {
-  emitting_pc_ = instruction.pc;
-  if (auto *scope = function_->getSubprogram()) {
-    ir_.SetCurrentDebugLocation(llvm::DILocation::get(context_, instruction.pc + 1, 0, scope));
-  }
-  values.r[15] = c32(instruction.pc);
-  pending_signal_ = c32(0);
-  abort_base_ = nullptr;
-  fetch_instruction(values, c32(instruction.pc), instruction.size);
-  if (instruction.operation == Operation::multiple || instruction.operation == Operation::single ||
-      instruction.operation == Operation::extra || instruction.operation == Operation::swap) {
-    abort_register_ = (instruction.word >> 16) & 15;
-    abort_base_ = values.r[abort_register_];
-  }
-  if (instruction.operation == Operation::branch) {
-    branch_instruction(instruction, values);
-    return;
-  }
-  const auto predicate = instruction.word >> condition_shift;
-  auto merged = join("predication");
-  auto *taken = block("execute");
-  if (predicate != 14) {
-    auto *skip = block("predicate.false");
-    ir_.CreateCondBr(condition(predicate, values.status), taken, skip);
-    ir_.SetInsertPoint(skip);
-    auto skipped = values;
-    skipped.r[15] = c32(instruction.next());
-    skipped.instructions = ir_.CreateAdd(skipped.instructions, c64(1));
-    skipped.cycles = ir_.CreateAdd(skipped.cycles, c64(1));
-    if ((variant_.mapping.control & 1) != 0) {
-      guard(ir_.CreateICmpEQ(pending_signal_, c32(0)), skipped, Signal::yielded, skipped.r[15]);
-    }
-    jump(merged, skipped);
-  } else {
-    ir_.CreateBr(taken);
-  }
-  ir_.SetInsertPoint(taken);
+bool Lowering::emit_operation(const Instruction &instruction, Values &values) {
   auto *old_status = values.status;
   switch (instruction.operation) {
     case Operation::alu: alu(instruction, values); break;
@@ -957,10 +921,54 @@ void Lowering::emit_instruction(const Instruction &instruction, Values &values) 
        ((instruction.word >> 16) & 15) == 7)) {
     signal_guard(instruction, values, old_status);
   }
-  if (!emit_event(instruction, values, old_status)) { jump(merged, values); }
-  ir_.SetInsertPoint(merged.block);
+  return emit_event(instruction, values, old_status);
+}
+
+void Lowering::emit_instruction(const Instruction &instruction, Values &values) {
+  emitting_pc_ = instruction.pc;
+  if (auto *scope = function_->getSubprogram()) {
+    ir_.SetCurrentDebugLocation(llvm::DILocation::get(context_, instruction.pc + 1, 0, scope));
+  }
+  values.r[15] = c32(instruction.pc);
+  pending_signal_ = c32(0);
   abort_base_ = nullptr;
-  values = merged.values;
+  fetch_instruction(values, c32(instruction.pc), instruction.size);
+  if (instruction.operation == Operation::multiple || instruction.operation == Operation::single ||
+      instruction.operation == Operation::extra || instruction.operation == Operation::swap) {
+    abort_register_ = (instruction.word >> 16) & 15;
+    abort_base_ = values.r[abort_register_];
+  }
+  if (instruction.operation == Operation::branch) {
+    branch_instruction(instruction, values);
+    return;
+  }
+  const auto predicate = instruction.word >> condition_shift;
+  Join merged{};
+  if (predicate != 14) {
+    merged = join("predication");
+    auto *taken = block("execute");
+    auto *skip = block("predicate.false");
+    ir_.CreateCondBr(condition(predicate, values.status), taken, skip);
+    ir_.SetInsertPoint(skip);
+    auto skipped = values;
+    skipped.r[15] = c32(instruction.next());
+    skipped.instructions = ir_.CreateAdd(skipped.instructions, c64(1));
+    skipped.cycles = ir_.CreateAdd(skipped.cycles, c64(1));
+    if ((variant_.mapping.control & 1) != 0) {
+      guard(ir_.CreateICmpEQ(pending_signal_, c32(0)), skipped, Signal::yielded, skipped.r[15]);
+    }
+    jump(merged, skipped);
+    ir_.SetInsertPoint(taken);
+  }
+  const bool event = emit_operation(instruction, values);
+  abort_base_ = nullptr;
+  if (merged.block != nullptr) {
+    if (!event) { jump(merged, values); }
+    ir_.SetInsertPoint(merged.block);
+    values = merged.values;
+  } else if (event) {
+    return;
+  }
   if (instruction.terminates) { return_transfer(values, exchanges(instruction)); }
 }
 

@@ -77,6 +77,8 @@ These rules come from whole-instrument measurements of the Blofeld emulator
    at unit entry and backwards transfers; forward heads reuse that proof.
    Indirect transfers conservatively include every forward head. The exact
    per-instruction path finishes a nearby bound. Counters combine per block.
+   Conditional execution creates a predicate branch and a state join.
+   Unconditional instructions stay on the current control-flow path.
 4. **Compute status bits where they can be observed.** A later instruction or an
    exit observes them; sticky bits accumulate in one value. In the dsp56300
    per-instruction path 33 of 39 host instructions of an ADD were status work.

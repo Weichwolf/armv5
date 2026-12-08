@@ -203,6 +203,7 @@ private:
                   Values &values,
                   llvm::Value *old_status,
                   bool yielded = false);
+  bool emit_operation(const Instruction &instruction, Values &values);
   void emit_instruction(const Instruction &instruction, Values &values);
   void branch_instruction(const Instruction &instruction, Values values);
   llvm::Value *condition(unsigned code, llvm::Value *status);

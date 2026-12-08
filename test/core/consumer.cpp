@@ -222,6 +222,29 @@ void cached_binding(bool thumb) {
                    "consumer-linked IR callback or bound native lifetime");
 }
 
+void predicate_control_flow() {
+  for (const bool conditional : {false, true}) {
+    constexpr unsigned always = 14;
+    constexpr unsigned equal = 0;
+    fixture::Program program;
+    program.word(fixture::data(13, false, 0, 0, true, 7, conditional ? equal : always));
+    program.word(fixture::branch(program.pc(), {.address = program.pc()}));
+    fixture::Machine machine(program);
+    const auto semantic = armv5::Core::lower(machine.image());
+    llvm::LLVMContext context;
+    const auto bytes = semantic.bitcode();
+    const llvm::StringRef bitcode(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    const auto module =
+        checked(llvm::parseBitcodeFile(llvm::MemoryBufferRef(bitcode, "predicate"), context));
+    const auto *entry = module->getFunction(semantic.exports().front());
+    fixture::require(entry != nullptr, "missing predicate fixture export");
+    const bool merges_predicate = std::ranges::any_of(*entry, [](const llvm::BasicBlock &block) {
+      return block.getName().starts_with("predication");
+    });
+    fixture::require(merges_predicate == conditional, "only a real predicate creates a merge");
+  }
+}
+
 void shared_indirect_targets() {
   constexpr unsigned targets = 64;
   fixture::Program program;
@@ -258,5 +281,6 @@ void consumer_binding() {
   cached_binding(false);
   cached_binding(true);
   partitioned_binding();
+  predicate_control_flow();
   shared_indirect_targets();
 }
