@@ -49,6 +49,11 @@ revokes the binding; execution continues only after a declared variant is
 installed. Record code identities and dependencies by explicit generation, never
 by hashing guest memory at run time.
 
+`NativeBuilder::reuse` lets the consumer bind a validated object before IR
+emission. An export name includes the digest of the declared inputs and the
+core compiler identity. The consumer's cache also identifies the native target
+and compilation pipeline, verifies the object, and emits a native unit on a miss.
+
 Direct preparation emits separate Exact and Direct units with the same operation
 lowering. Cold installation derives a protected host view from shared physical
 storage and actual guest translation state, then selects eligible entries.

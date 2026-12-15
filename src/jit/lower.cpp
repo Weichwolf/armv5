@@ -1088,13 +1088,11 @@ void setup_module(llvm::Module &module, llvm::DIBuilder &debug) {
   module.addModuleFlag(llvm::Module::Warning, "Dwarf Version", 4);
 }
 
-void emit_unit(Image &image, const Unit &unit, llvm::Module &module, llvm::DIBuilder &debug) {
+std::string unit_name(const Image &image, const Unit &unit) {
   const auto &variant = image.variants[unit.variant];
   const auto *const suffix = unit.verified ? "f" : "e";
-  auto name = "armv5_" + image.key + "_v" + std::to_string(variant.id) + "_m" +
-              std::to_string(unit.mode) + (unit.thumb ? "t" : "a") + (unit.direct ? "d" : suffix);
-  Lowering(image, variant, module, name, unit, debug).emit();
-  image.exports.push_back(std::move(name));
+  return "armv5_" + image.key + "_v" + std::to_string(variant.id) + "_m" +
+         std::to_string(unit.mode) + (unit.thumb ? "t" : "a") + (unit.direct ? "d" : suffix);
 }
 
 void encode_module(const Image &image,
@@ -1117,7 +1115,11 @@ void lower_llvm(Image &image) {
   llvm::Module module(image.identity, context);
   llvm::DIBuilder debug(module);
   setup_module(module, debug);
-  for (const auto &unit : image.units) { emit_unit(image, unit, module, debug); }
+  for (const auto &unit : image.units) {
+    auto name = unit_name(image, unit);
+    Lowering(image, image.variants[unit.variant], module, name, unit, debug).emit();
+    image.exports.push_back(std::move(name));
+  }
   llvm::SmallVector<char, 0> bytes;
   encode_module(image, module, debug, bytes);
   const auto view = std::as_bytes(std::span(bytes.data(), bytes.size()));
@@ -1126,17 +1128,20 @@ void lower_llvm(Image &image) {
 
 void lower_units(Image &image, const NativeBuilder &builder) {
   for (const auto &unit : image.units) {
-    llvm::SmallVector<char, 0> bytes;
-    {
-      llvm::LLVMContext context;
-      llvm::Module module(image.identity, context);
-      llvm::DIBuilder debug(module);
-      setup_module(module, debug);
-      emit_unit(image, unit, module, debug);
-      encode_module(image, module, debug, bytes);
+    auto name = unit_name(image, unit);
+    if (builder.reuse == nullptr || !builder.reuse(builder.owner, name)) {
+      llvm::SmallVector<char, 0> bytes;
+      {
+        llvm::LLVMContext context;
+        llvm::Module module(image.identity, context);
+        llvm::DIBuilder debug(module);
+        setup_module(module, debug);
+        Lowering(image, image.variants[unit.variant], module, name, unit, debug).emit();
+        encode_module(image, module, debug, bytes);
+      }
+      builder.emit(builder.owner, name, std::as_bytes(std::span(bytes.data(), bytes.size())));
     }
-    builder.emit(
-        builder.owner, image.exports.back(), std::as_bytes(std::span(bytes.data(), bytes.size())));
+    image.exports.push_back(std::move(name));
   }
 }
 } // namespace armv5::detail
