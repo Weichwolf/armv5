@@ -2,6 +2,7 @@
 #include "armv5/core.hpp"
 
 #include "armv5/memory.hpp"
+#include "cache.hpp"
 #include "escape.hpp"
 #include "identity.hpp"
 #include "jit/image.hpp"
@@ -75,6 +76,7 @@ struct Snapshot::Impl {
   std::string pending_image;
   detail::Mmu mmu;
   InterruptResumes interrupt_resumes;
+  std::optional<detail::DataCache> data_cache;
 };
 
 Snapshot::Snapshot(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
@@ -135,6 +137,7 @@ struct Core::Impl {
   std::vector<HostRange> code_ranges;
   std::string identity, pending_image;
   detail::Mmu mmu;
+  std::optional<detail::DataCache> data_cache;
   detail::CachedTranslations translations;
   std::uint64_t translation_generation = 0;
   std::uint32_t fetch_ready = 0;
@@ -163,7 +166,12 @@ struct Core::Impl {
 
   std::vector<CodeBinding> code_bindings;
 
-  Impl(Memory memory, Io callbacks) : io(callbacks) {
+  Impl(Memory memory, Io callbacks, DataCacheProfile cache) : io(callbacks) {
+    if (cache == DataCacheProfile::cache_8k) { data_cache.emplace(detail::DataCache::sets_8k); }
+    if (cache == DataCacheProfile::cache_16k) {
+      data_cache.emplace(detail::DataCache::sets_16k);
+      runtime.cache_type = detail::Runtime::cache_type_16k;
+    }
     runtime.owner = this;
     runtime.translations = &translations;
     runtime.access = &access;
@@ -171,6 +179,7 @@ struct Core::Impl {
     runtime.fetch = &fetch;
     runtime.invalidate = &invalidate;
     runtime.invalidate_code = &invalidate_code;
+    runtime.cache_operation = &cache_operation;
     rebind(memory);
   }
 
@@ -624,9 +633,11 @@ struct Core::Impl {
     return access_failure;
   }
 
-  std::uint64_t transaction(CallbackAccess request) {
+  std::uint64_t transaction(CallbackAccess request, bool bus = false) {
     const auto [address, width, operation, value, replacement] = request;
-    const auto storage = storage_address(address, false);
+    const auto storage =
+        bus ? StorageAddress{.space = Memory::Space::bus, .relative = address, .available = 0}
+            : storage_address(address, false);
     const auto *region = this->region(storage.relative, width, storage.space);
     if (region == nullptr) {
       return callback({.address = address,
@@ -640,7 +651,7 @@ struct Core::Impl {
       // attempts the write. Keep its code-alias effects before latching Abort.
       if (operation == 2 && region->writable) {
         request.operation = 1;
-        (void)transaction(request);
+        (void)transaction(request, bus);
       }
       runtime.signal = static_cast<std::uint32_t>(detail::Signal::external_abort);
       runtime.address = address;
@@ -787,6 +798,92 @@ struct Core::Impl {
     translations.biases[index] = reinterpret_cast<std::uintptr_t>(bytes.data()) - page;
   }
 
+  struct CacheBus {
+    Impl *owner;
+    std::uintptr_t read, write;
+    detail::Runtime::Callbacks callbacks;
+
+    static bool access(void *context, detail::DataCache::BusRequest request, std::uint32_t &value) {
+      const auto &bus = *static_cast<CacheBus *>(context);
+      auto &owner = *bus.owner;
+      const auto replacement = request.writing ? bus.write : bus.read;
+      const auto *mapped = owner.region(request.address, request.width);
+      const bool callback = replacement != 0 || (request.writing ? owner.io.write != nullptr
+                                                                 : owner.io.read != nullptr);
+      if (mapped == nullptr && callback && bus.callbacks == detail::Runtime::Callbacks::probe) {
+        owner.runtime.signal = static_cast<std::uint32_t>(detail::Signal::mmu_callback);
+        return false;
+      }
+      const bool was_revoked = owner.revoked;
+      const auto result = owner.transaction({.address = request.address,
+                                             .width = request.width,
+                                             .operation = request.writing ? 1U : 0U,
+                                             .value = request.value,
+                                             .replacement = replacement},
+                                            true);
+      if ((result & access_failure) != 0) {
+        // ARM926 cache fills/writebacks and buffered stores cannot externally abort.
+        // Missing bus storage is an explicit consumer memory fault instead.
+        owner.runtime.signal = static_cast<std::uint32_t>(detail::Signal::memory);
+        return false;
+      }
+      if (!was_revoked && owner.revoked) { owner.revocation_address = request.mva; }
+      value = static_cast<std::uint32_t>(result);
+      return true;
+    }
+  };
+
+  detail::DataCache *mapped_data_cache(Memory::Space space, std::uint32_t attributes) {
+    if (data_cache && space == Memory::Space::bus && (runtime.system.mapping.control & 4) != 0 &&
+        (attributes & 2) != 0) {
+      return &*data_cache;
+    }
+    return nullptr;
+  }
+
+  std::uint64_t access_cached_data(detail::DataCache &cache,
+                                   detail::DataCache::Request request,
+                                   std::uint32_t address,
+                                   CacheBus bus,
+                                   std::uint64_t previous_generation) {
+    const auto cached = cache.access(request, &CacheBus::access, &bus);
+    if (!cached) { return access_failure; }
+    if (revoked) {
+      runtime.signal = static_cast<std::uint32_t>(detail::Signal::changed);
+      runtime.address = address;
+    }
+    if (fetch_active && previous_generation != mmu.generation && runtime.signal == 0) {
+      runtime.signal = static_cast<std::uint32_t>(detail::Signal::redispatch);
+    }
+    return *cached;
+  }
+
+  static std::uint64_t cache_operation(detail::Runtime *runtime,
+                                       std::uint32_t operand,
+                                       unsigned selector,
+                                       detail::Runtime::PageCallback read_callback,
+                                       detail::Runtime::WriteCallback write_callback,
+                                       detail::Runtime::Callbacks callbacks) noexcept {
+    const detail::Escape::Suspend suspension;
+    auto &owner = *static_cast<Impl *>(runtime->owner);
+    if (!owner.data_cache) { return 0x40000000; }
+    CacheBus bus{.owner = &owner,
+                 .read = static_cast<std::uintptr_t>(read_callback),
+                 .write = static_cast<std::uintptr_t>(write_callback),
+                 .callbacks = callbacks};
+    std::uint32_t result = 0;
+    if (!owner.data_cache->maintain({.selector = selector,
+                                     .operand = operand,
+                                     .big = (runtime->system.mapping.control & 0x80) != 0},
+                                    &CacheBus::access,
+                                    &bus,
+                                    result)) {
+      return access_failure;
+    }
+    if (owner.revoked) { runtime->signal = static_cast<std::uint32_t>(detail::Signal::changed); }
+    return result;
+  }
+
   static std::uint64_t virtual_access(detail::Runtime *runtime,
                                       std::uint32_t address,
                                       detail::Runtime::Width access_width,
@@ -794,6 +891,7 @@ struct Core::Impl {
                                       std::uint32_t value,
                                       detail::Runtime::DataCallback data_callback,
                                       detail::Runtime::PageCallback page_callback,
+                                      detail::Runtime::WriteCallback write_callback,
                                       std::uint32_t first,
                                       unsigned count,
                                       detail::Runtime::Privilege privilege,
@@ -819,6 +917,25 @@ struct Core::Impl {
     if (width == 4) { translated.mva |= first & 3; }
     if (owner.translation_failure(translated, false, address)) { return access_failure; }
     const auto storage = owner.storage_address(translated.physical, false);
+    if (auto *cache = owner.mapped_data_cache(storage.space, translated.attributes)) {
+      return owner.access_cached_data(
+          *cache,
+          {.mva = detail::Mmu::modified(runtime->system.mapping, address),
+           .physical = translated.physical,
+           .value = value,
+           .lockdown = runtime->system.data_cache_lockdown,
+           .width = width,
+           .operation = static_cast<detail::DataCache::Operation>(operation),
+           .big = (runtime->system.mapping.control & 0x80) != 0,
+           .back = (translated.attributes & 1) != 0,
+           .round_robin = (runtime->system.mapping.control & 0x4000) != 0},
+          address,
+          {.owner = &owner,
+           .read = page_read,
+           .write = static_cast<std::uintptr_t>(write_callback),
+           .callbacks = callbacks},
+          generation);
+    }
     if (owner.region(storage.relative, width, storage.space) == nullptr &&
         callbacks == detail::Runtime::Callbacks::probe) {
       bool present = replacement != 0;
@@ -1136,7 +1253,8 @@ struct Core::Impl {
     view_ready = false;
     protected_backings.clear();
     runtime.view_base = 0;
-    if (image.options.memory_mode != CompileOptions::MemoryMode::direct ||
+    if ((data_cache && (variant.mapping.control & 5) == 5) ||
+        image.options.memory_mode != CompileOptions::MemoryMode::direct ||
         (runtime.system.tlb_lockdown & 1) != 0 || io.read != nullptr || io.write != nullptr ||
         io.swap != nullptr || !image.options.callbacks.empty()) {
       return;
@@ -1461,7 +1579,10 @@ struct Core::Impl {
   }
 };
 
-Core::Core(Memory memory, Io io) : impl_(std::make_unique<Impl>(memory, io)) {}
+Core::Core(Memory memory, Io io) : Core(memory, io, DataCacheProfile::functional) {}
+
+Core::Core(Memory memory, Io io, DataCacheProfile cache)
+    : impl_(std::make_unique<Impl>(memory, io, cache)) {}
 
 Core::~Core() = default;
 
@@ -1620,7 +1741,8 @@ Snapshot Core::save() const {
                                                    impl_->external_entry,
                                                    impl_->pending_image,
                                                    impl_->mmu,
-                                                   impl_->interrupt_resumes));
+                                                   impl_->interrupt_resumes,
+                                                   impl_->data_cache));
 }
 
 void Core::restore(const Snapshot &snapshot) {
@@ -1633,7 +1755,15 @@ void Core::restore(const Snapshot &snapshot) {
        tcm_size_bits) != 0) {
     throw std::invalid_argument("snapshot TCM geometry differs from the current memory profile");
   }
+  const auto &saved_cache = snapshot.impl_->data_cache;
+  const auto cache_sets = [](const std::optional<detail::DataCache> &cache) {
+    return cache ? cache->sets() : 0;
+  };
+  if (cache_sets(saved_cache) != cache_sets(impl_->data_cache)) {
+    throw std::invalid_argument("snapshot data cache geometry differs from the current profile");
+  }
   auto interrupt_resumes = snapshot.impl_->interrupt_resumes;
+  auto data_cache = saved_cache;
   impl_->continuation = snapshot.impl_->state;
   impl_->runtime.r = snapshot.impl_->state.registers.r;
   impl_->runtime.cpsr = snapshot.impl_->state.registers.cpsr;
@@ -1647,6 +1777,7 @@ void Core::restore(const Snapshot &snapshot) {
   }
   impl_->runtime.banks = snapshot.impl_->state.banks;
   impl_->mmu = snapshot.impl_->mmu;
+  impl_->data_cache = std::move(data_cache);
   impl_->clear_translations();
   impl_->external_entry = snapshot.impl_->external_entry;
   impl_->pending_image = snapshot.impl_->pending_image;
@@ -1717,6 +1848,7 @@ void Core::interrupt(InterruptRequest request) {
 void Core::reset(std::uint32_t vector) {
   impl_->stopped();
   if ((vector & 3) != 0) { throw std::invalid_argument("reset vector must be word aligned"); }
+  if (auto &cache = impl_->data_cache; cache) { cache->reset(); }
   impl_->continuation = {};
   impl_->pending_image.clear();
   impl_->interrupt_resumes = {};

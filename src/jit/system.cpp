@@ -19,7 +19,7 @@ using System = Registers::System;
 using Mapping = System::Mapping;
 constexpr auto system_base = offsetof(Runtime, system);
 constexpr auto mapping_base = system_base + offsetof(System, mapping);
-constexpr std::uint32_t processor_id = 0x41069265, cache_type = 0x1d112152, table_mask = 0xffffc000,
+constexpr std::uint32_t processor_id = 0x41069265, table_mask = 0xffffc000,
                         process_mask = 0xfe000000, tlb_lockdown_mask = 0x1c000001;
 
 struct RegisterSelection {
@@ -152,6 +152,64 @@ Signal Lowering::system_signal(const Instruction &instruction) {
   return mapping ? Signal::mapping_change : Signal::redispatch;
 }
 
+llvm::Value *
+Lowering::data_cache_transfer(const Instruction &instruction, Values &values, unsigned selector) {
+  const bool reading = instruction.operation == Operation::system_read;
+  const auto destination = (instruction.word >> 12) & 15;
+  auto *const operand = reading ? c32(0) : reg(instruction, values, destination);
+  auto *type = llvm::FunctionType::get(ir_.getInt64Ty(),
+                                       {ir_.getPtrTy(),
+                                        ir_.getInt32Ty(),
+                                        ir_.getInt32Ty(),
+                                        ir_.getInt64Ty(),
+                                        ir_.getInt64Ty(),
+                                        ir_.getInt8Ty()},
+                                       false);
+  auto *callee = load(ir_.getPtrTy(), offsetof(Runtime, cache_operation));
+  const auto invoke = [&](unsigned callbacks) {
+    auto *call = ir_.CreateCall(type,
+                                callee,
+                                {runtime_,
+                                 operand,
+                                 c32(selector),
+                                 callback_address(CallbackBinding::Role::read),
+                                 callback_address(CallbackBinding::Role::write),
+                                 ir_.getInt8(callbacks)});
+    call->addParamAttr(5, llvm::Attribute::ZExt);
+    return call;
+  };
+  auto *previous_signal = pending_signal_;
+  auto *probe = invoke(0);
+  auto *source = ir_.GetInsertBlock();
+  auto *retry = block("cache.io");
+  auto *completed = block("cache.result");
+  cold_branch(ir_.CreateICmpNE(load(ir_.getInt32Ty(), offsetof(Runtime, signal)),
+                               c32(static_cast<unsigned>(Signal::mmu_callback))),
+              completed,
+              retry);
+  ir_.SetInsertPoint(retry);
+  materialize(values);
+  store(c32(0), offsetof(Runtime, signal));
+  auto *slow = invoke(1);
+  auto *retried = ir_.GetInsertBlock();
+  ir_.CreateBr(completed);
+  ir_.SetInsertPoint(completed);
+  auto *result = ir_.CreatePHI(ir_.getInt64Ty(), 2);
+  result->addIncoming(probe, source);
+  result->addIncoming(slow, retried);
+  auto *accepted = block("cache.accepted");
+  auto *failed = block("cache.failed");
+  cold_branch(ir_.CreateICmpEQ(ir_.CreateLShr(result, c64(32)), c64(0)), accepted, failed);
+  ir_.SetInsertPoint(failed);
+  finish_exit(values,
+              load(ir_.getInt32Ty(), offsetof(Runtime, signal)),
+              load(ir_.getInt32Ty(), offsetof(Runtime, address)));
+  ir_.SetInsertPoint(accepted);
+  auto *signal = load(ir_.getInt32Ty(), offsetof(Runtime, signal));
+  pending_signal_ = ir_.CreateSelect(ir_.CreateICmpEQ(signal, c32(0)), previous_signal, signal);
+  return ir_.CreateTrunc(result, ir_.getInt32Ty());
+}
+
 void Lowering::cache_transfer(const Instruction &instruction, Values &values, unsigned selector) {
   const bool reading = instruction.operation == Operation::system_read;
   const auto destination = (instruction.word >> 12) & 15;
@@ -159,6 +217,10 @@ void Lowering::cache_transfer(const Instruction &instruction, Values &values, un
   const auto group = selector >> 3;
   if (reading != ((group == 10 || group == 14) && operation == 3)) {
     refuse(image_.identity, instruction.pc, "unpredictable cache maintenance direction");
+  }
+  llvm::Value *result = c32(status_z);
+  if (group == 6 || group == 7 || group == 10 || group == 14) {
+    result = data_cache_transfer(instruction, values, selector);
   }
   if (!reading && (group == 5 || group == 7)) {
     auto *type = llvm::FunctionType::get(
@@ -174,7 +236,6 @@ void Lowering::cache_transfer(const Instruction &instruction, Values &values, un
     call->addParamAttr(2, llvm::Attribute::ZExt);
     pending_signal_ = load(ir_.getInt32Ty(), offsetof(Runtime, signal));
   }
-  auto *result = c32(status_z);
   if (reading) {
     if (destination == 15) {
       values.status = ir_.CreateOr(ir_.CreateAnd(values.status, c32(~nzcv_mask)),
@@ -222,7 +283,8 @@ void Lowering::system_transfer(const Instruction &instruction, Values &values) {
   if (cp14) {
     value = c32(0);
   } else if (number == 0) {
-    value = selector == 1 ? c32(cache_type) : c32(processor_id);
+    value =
+        selector == 1 ? load(ir_.getInt32Ty(), offsetof(Runtime, cache_type)) : c32(processor_id);
     if (selector == 2) { value = load(ir_.getInt32Ty(), offsetof(Runtime, tcm_status)); }
   } else if (offset) {
     value = load(ir_.getInt32Ty(), *offset);

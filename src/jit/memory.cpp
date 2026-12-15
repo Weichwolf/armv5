@@ -146,6 +146,7 @@ llvm::Value *Lowering::uncached_access(
       value,
       callback_address(role),
       callback_address(CallbackBinding::Role::read),
+      callback_address(CallbackBinding::Role::write),
       access_first_,
       c32(access_count_),
       ir_.getInt8(static_cast<std::uint8_t>(mode_ != user_mode && !user_transfer)),
@@ -157,7 +158,7 @@ llvm::Value *Lowering::uncached_access(
   auto *callee = load(ir_.getPtrTy(), offsetof(Runtime, virtual_access));
   auto invoke = [&]() {
     auto *call = ir_.CreateCall(type, callee, arguments);
-    for (const auto index : {2U, 9U, 10U}) { call->addParamAttr(index, llvm::Attribute::ZExt); }
+    for (const auto index : {2U, 10U, 11U}) { call->addParamAttr(index, llvm::Attribute::ZExt); }
     return call;
   };
   auto *probe = invoke();
