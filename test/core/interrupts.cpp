@@ -271,7 +271,7 @@ void abort_after_code_write() {
                    "partial-store revocation keeps changed-code address and entered abort state");
 }
 
-enum class InterruptContinuation : std::uint8_t { declared, interrupted, redirected };
+enum class InterruptContinuation : std::uint8_t { declared, interrupted, shared, redirected };
 
 void partitioned_interrupt_return(bool thumb,
                                   InterruptContinuation continuation,
@@ -285,6 +285,7 @@ void partitioned_interrupt_return(bool thumb,
   constexpr std::uint32_t result = 57;
   const auto resume_address = entry + (thumb ? 2U : 4U);
   const bool declared = continuation == InterruptContinuation::declared;
+  const bool shared = continuation == InterruptContinuation::shared;
   const bool redirected = continuation == InterruptContinuation::redirected;
   const bool fast = request.kind == armv5::InterruptRequest::Kind::fiq;
   const auto vector_address = fast ? fiq_vector_address : irq_vector_address;
@@ -316,19 +317,22 @@ void partitioned_interrupt_return(bool thumb,
                                                : armv5::CodeSpan::InstructionSet::arm},
       armv5::CodeSpan{
           .address = vector_address, .bytes = vector.bytes(), .processor_modes = handler_modes}};
-  // The handler variant has a System ARM unit and no System Thumb unit.
+  // Interrupt returns can target identical shared code in both variants.
   const std::array handler_spans{
       armv5::CodeSpan{
           .address = handler_entry, .bytes = handler.bytes(), .processor_modes = handler_modes},
       armv5::CodeSpan{
-          .address = vector_address, .bytes = vector.bytes(), .processor_modes = system_modes}};
+          .address = vector_address, .bytes = vector.bytes(), .processor_modes = system_modes},
+      foreground_spans.front()};
   const std::array foreground_entries{entry, resume_address};
-  constexpr std::array handler_entries{handler_entry};
+  const std::array handler_entries{handler_entry, resume_address};
   const std::array variants{
       armv5::CodeVariant{.id = foreground,
                          .spans = foreground_spans,
                          .entries = std::span(foreground_entries).first(declared ? 2U : 1U)},
-      armv5::CodeVariant{.id = interrupt, .spans = handler_spans, .entries = handler_entries}};
+      armv5::CodeVariant{.id = interrupt,
+                         .spans = std::span(handler_spans).first(shared ? 3U : 2U),
+                         .entries = std::span(handler_entries).first(shared ? 2U : 1U)}};
   const std::array transitions{armv5::CodeTransition{.source_variant = foreground,
                                                      .destination_variant = interrupt,
                                                      .address = handler_entry},
@@ -455,6 +459,8 @@ void nested_irq_variant_return() {
       armv5::Memory::Region{.address = nested.address(), .bytes = nested_ram, .executable = true}};
   const armv5::CodeSpan vector_span{
       .address = vector.address(), .bytes = vector_ram, .processor_modes = irq_modes};
+  const armv5::CodeSpan outer_resume_span{
+      .address = outer_resume, .bytes = resume_ram, .processor_modes = system_modes};
   const std::array foreground_spans{vector_span,
                                     armv5::CodeSpan{.address = program.address(),
                                                     .bytes = program_ram,
@@ -462,15 +468,16 @@ void nested_irq_variant_return() {
   const std::array outer_spans{
       vector_span,
       armv5::CodeSpan{.address = outer_entry, .bytes = prologue_ram, .processor_modes = irq_modes},
-      armv5::CodeSpan{
-          .address = outer_resume, .bytes = resume_ram, .processor_modes = system_modes},
+      outer_resume_span,
       armv5::CodeSpan{
           .address = outer_epilogue, .bytes = epilogue_ram, .processor_modes = irq_modes}};
-  const std::array inner_spans{armv5::CodeSpan{
-      .address = nested.address(), .bytes = nested_ram, .processor_modes = irq_modes}};
+  const std::array inner_spans{armv5::CodeSpan{.address = nested.address(),
+                                               .bytes = nested_ram,
+                                               .processor_modes = irq_modes},
+                               outer_resume_span};
   constexpr std::array foreground_entries{foreground_entry};
   constexpr std::array outer_entries{outer_entry};
-  constexpr std::array inner_entries{inner_entry};
+  constexpr std::array inner_entries{inner_entry, outer_resume};
   const std::array variants{
       armv5::CodeVariant{
           .id = foreground, .spans = foreground_spans, .entries = foreground_entries},
@@ -543,6 +550,7 @@ void interrupts() {
   for (const auto request : {irq, fiq}) {
     for (const auto target : {InterruptContinuation::declared,
                               InterruptContinuation::interrupted,
+                              InterruptContinuation::shared,
                               InterruptContinuation::redirected}) {
       partitioned_interrupt_return(false, target, request);
       partitioned_interrupt_return(true, target, request);
