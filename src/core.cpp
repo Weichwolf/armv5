@@ -284,17 +284,19 @@ struct Core::Impl {
                                                       std::uint32_t returning_mode) {
     auto saved = take_interrupt_resume(returning_mode);
     const auto status = runtime.cpsr;
-    if (declared_address(runtime.r[15], status & mode_bits, (status & thumb_bit) != 0)) {
-      return ordinary;
-    }
+    const auto local =
+        declared_address(runtime.r[15], status & mode_bits, (status & thumb_bit) != 0);
     const auto &transitions = binding->image->transitions;
-    if (std::ranges::any_of(transitions, [this](const CodeTransition &transition) {
+    if (!local && std::ranges::any_of(transitions, [this](const CodeTransition &transition) {
           return transition_matches(transition);
         })) {
       return detail::Signal::transfer;
     }
-    if (saved && !revoked && saved->status == status && saved->image->key == binding->image->key) {
-      const CodeTransition resume{.source_variant = binding->image->variants[variant_index].id,
+    // A shared return address can also be present in the handler variant.
+    const auto current = binding->image->variants[variant_index].id;
+    if (saved && saved->variant != current && !revoked && saved->status == status &&
+        saved->image->key == binding->image->key) {
+      const CodeTransition resume{.source_variant = current,
                                   .destination_variant = saved->variant,
                                   .address = saved->address};
       if (transition_matches(resume)) {
