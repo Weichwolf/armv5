@@ -130,10 +130,11 @@ provider in `test/core/provider.cpp` demonstrates consumer linking and binding.
 contains the control register, translation-table base, domains, FCSE PID and
 instruction/data TCM region registers. Fault-status/address, context ID and
 lockdown registers are separate fields. They are included in state inspection
-and snapshots. The current profile reports r0p5 ID `0x41069265`, 16KB instruction
-and 8KB data caches, four ways and 32-byte lines. MMU/FCSE translation and TLB
-operations and functional cache controls are described below. Cache geometry
-defines register fields and maintenance ranges; cache contents are not modeled.
+and snapshots. The profile reports r0p5 ID `0x41069265`, a 16KB instruction cache
+and an 8KB data cache by default. Both geometries use four ways and 32-byte lines.
+`Core(memory, io, DataCacheProfile::cache_16k)` selects a 16KB data cache and
+reports that geometry through CP15. The cache behavior and profile choices are
+described below.
 
 `CodeVariant::mapping` optionally declares the CP15 assumptions for that coherent
 variant. Omission inherits the reset mapping and `CompileOptions::big_endian`.
@@ -253,19 +254,25 @@ binding even if its bytes match; an undeclared translated alias still refuses.
 TLB maintenance under M=1 revokes through a declared transition, which may target
 the same variant. Variants still require their exact declared CP15 context.
 
-Cache controls have a functional translation model. CP15 C/I/RR and the c9
-lockdown fields remain readable/writable, but the core retains no cache bytes,
-tags, dirty state, replacement or write-buffer contents. All data accesses use
-consumer storage after ordinary MMU permission and TCM selection. Cache timing
-and stale-cache behavior are outside this model. Both c9 cache lockdown registers
-reset to `0xfff0`; bits 15:4 read as ones. Guest read-modify-write sequences
-preserve those required-one fields.
+CP15 C/I/RR and the c9 lockdown fields are readable and writable in every
+profile. Both c9 cache lockdown registers reset to `0xfff0`. Bits 15:4 read
+as ones and guest read-modify-write sequences preserve them.
 
-Data-cache invalidate, clean, clean-and-invalidate and write-buffer drain are
-accepted without memory-content effects. Test-clean and test-clean-invalidate
-return bit 30 set (clean); other result bits are zero. MRC R15 updates NZCV only.
-Instruction prefetch is accepted without a stored cache fill. These operations
-do not touch an address merely because it appears in their operand.
+The default `DataCacheProfile::functional` accesses consumer storage after MMU
+permission checks and TCM selection. Data maintenance leaves the contents of
+consumer memory intact. Test-clean and test-clean-invalidate report bit 30 set
+and other result bits clear. MRC R15 updates NZCV only.
+
+The optional `cache_8k` and `cache_16k` profiles retain cacheable external data
+after permission checks when C and M are enabled. Following ARM926 DDI 0198E
+sections 4.1–4.3, fills use MVA tags, fetch the critical word first and retain the
+physical backing for write-back. Write misses go to the bus. Write hits follow
+the page's C/B attributes. Clean writes dirty half-lines back. MVA and Set/Way
+maintenance use the supplied operand, and test-clean reports completion after
+servicing dirty lines. Snapshots preserve the cache and replacement state and
+require matching geometry. Direct images select their Exact entry when active
+DCache semantics are needed. External transfers complete synchronously.
+Stored ICache lines, cache timing and the asynchronous write buffers remain open.
 
 Instruction-cache invalidation declares a code change, including when I is clear.
 Whole-cache and combined I/D invalidation revoke the installed binding. MVA
@@ -275,8 +282,7 @@ conservatively includes every way of the selected index. The operation retires
 once and leaves cold before its successor. The consumer must declare a matching
 transition at that successor and revalidate by installing the appropriate variant.
 An undeclared invalidation reports changed code at the maintenance instruction.
-Snapshots preserve pending transitions; there is no hidden cache content to save
-or rebind. WFI behavior is described below.
+Snapshots preserve pending transitions. WFI behavior is described below.
 
 The profile has no external coprocessors in slots 0–13. Their MRC/MCR, CDP,
 LDC/STC and MCRR/MRRC instructions take Undefined before operand transfer, memory

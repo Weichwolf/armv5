@@ -12,6 +12,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(armv5_sources
   src/core.cpp
+  src/cache.cpp src/cache.hpp
   src/escape.cpp src/escape.hpp
   src/mmu.cpp src/mmu.hpp
   src/runtime.hpp src/system.hpp

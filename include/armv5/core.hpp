@@ -240,7 +240,9 @@ private:
 // synchronous callback. Preparation is static and independent of any instance.
 class Core {
 public:
+  enum class DataCacheProfile : std::uint8_t { functional, cache_8k, cache_16k };
   explicit Core(Memory memory = {}, Io io = {});
+  Core(Memory memory, Io io, DataCacheProfile cache);
   ~Core();
   Core(const Core &) = delete;
   Core &operator=(const Core &) = delete;

@@ -34,10 +34,12 @@ public:
   std::unique_ptr<armv5::Core> core;
   std::optional<armv5::NativeImage> native;
 
-  explicit MmuMachine(const std::vector<ModeProgram> &programs,
-                      std::vector<std::uint32_t> declared_vectors = {},
-                      bool big_endian = false,
-                      armv5::Io io = {})
+  explicit MmuMachine(
+      const std::vector<ModeProgram> &programs,
+      std::vector<std::uint32_t> declared_vectors = {},
+      bool big_endian = false,
+      armv5::Io io = {},
+      armv5::Core::DataCacheProfile cache = armv5::Core::DataCacheProfile::functional)
       : big(big_endian), vectors(std::move(declared_vectors)) {
     constexpr std::uint32_t little_control = 0x50079;
     constexpr std::uint32_t big_control = 0x500f9;
@@ -73,7 +75,8 @@ public:
                         .writable = region.writable,
                         .executable = region.executable});
     }
-    core = std::make_unique<armv5::Core>(armv5::Memory{.regions = regions, .generation = 0}, io);
+    core = std::make_unique<armv5::Core>(
+        armv5::Memory{.regions = regions, .generation = 0}, io, cache);
     first(0, code_section);  // Code: 1MB section, domain 0, AP=3.
     first(32, data_section); // Data: domain 1, AP=3.
   }

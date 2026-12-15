@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 
 namespace {
 constexpr std::uint32_t caches = 0x5004;
@@ -100,9 +101,140 @@ void invalidate(Invalidation operation, Context context) {
   fixture::require(machine.core->state() == after && machine.data == ram,
                    "snapshot restores the exact pending invalidation transition");
 }
+
+struct DataProfile {
+  armv5::Core::DataCacheProfile cache;
+  std::uint32_t type;
+};
+
+void data_visibility(DataProfile profile, bool big) {
+  constexpr std::uint32_t read_cache_type = 0xee103f30;
+  constexpr std::uint32_t load = 0xe5901000;
+  constexpr std::uint32_t store = 0xe5802000;
+  constexpr std::uint32_t clean = 0xee070f3a;
+  constexpr std::uint32_t invalidate_line = 0xee070f36;
+  constexpr std::uint32_t second_half_offset = 0x4010;
+  constexpr std::uint32_t initial_value = 0x101;
+  constexpr std::uint32_t initial_neighbour = 0x202;
+  constexpr std::uint32_t stored_value = 0x303;
+  constexpr std::uint32_t prefill_dma = 0x404;
+  constexpr std::uint32_t cached_dma = 0x505;
+  constexpr std::uint32_t neighbour_dma = 0x606;
+  constexpr std::uint32_t postclean_dma = 0x707;
+  fixture::Program code(fixture::MmuMachine::entry, big);
+  for (const auto word :
+       {read_cache_type, store, load, load, store, clean, load, invalidate_line, load}) {
+    code.word(word);
+  }
+  fixture::MmuMachine machine(
+      {{.program = code, .modes = {fixture::supervisor_mode}}}, {}, big, {}, profile.cache);
+  constexpr std::uint32_t data_cache_enable = 4;
+  constexpr std::uint32_t cacheable_write_back = 0x00200c3e;
+  machine.context.control |= data_cache_enable;
+  machine.first(32, cacheable_write_back);
+  auto cpu_word = std::span(machine.data).subspan(0x4000, 4);
+  auto other_half = std::span(machine.data).subspan(second_half_offset, 4);
+  fixture::put(cpu_word, initial_value, big);
+  fixture::put(other_half, initial_neighbour, big);
+  machine.prepare(false);
+  auto &core = *machine.core;
+  auto registers = core.registers();
+  registers.r[0] = fixture::MmuMachine::data_virtual;
+  registers.r[2] = stored_value;
+  core.set_registers(registers);
+  fixture::require(core.run(2).progress.instructions == 2 &&
+                       core.registers().r[3] == profile.type &&
+                       fixture::get(cpu_word, big) == stored_value,
+                   "Cache type readback and a store miss leave data in physical memory");
+  fixture::put(cpu_word, prefill_dma, big);
+  fixture::require(core.run(1).progress.instructions == 1 && core.registers().r[1] == prefill_dma,
+                   "The store miss must leave the line empty for a later read fill");
+  fixture::put(cpu_word, cached_dma, big);
+  fixture::put(other_half, neighbour_dma, big);
+  fixture::require(core.run(2).progress.instructions == 2 && core.registers().r[1] == prefill_dma &&
+                       fixture::get(cpu_word, big) == cached_dma,
+                   "The live DCache line hides DMA writes and retains CPU dirty data");
+  const auto dirty = core.save();
+  fixture::require(core.run(1).progress.instructions == 1 &&
+                       fixture::get(cpu_word, big) == stored_value &&
+                       fixture::get(other_half, big) == neighbour_dma,
+                   "Clean updates only the dirty half by its physical address");
+  fixture::put(cpu_word, postclean_dma, big);
+  fixture::require(core.run(3).progress.instructions == 3 && core.registers().r[1] == postclean_dma,
+                   "Invalidate makes the external write visible at the next load");
+  core.restore(dirty);
+  fixture::require(core.run(1).progress.instructions == 1 &&
+                       fixture::get(cpu_word, big) == stored_value,
+                   "Snapshot retains dirty data outside the consumer backing");
+  armv5::Core functional;
+  const auto before = functional.state();
+  bool refused{};
+  try {
+    functional.restore(dirty);
+  } catch (const std::invalid_argument &) { refused = true; }
+  fixture::require(refused && functional.state() == before,
+                   "Snapshot restore refuses incompatible cache geometry before mutation");
+}
+
+void data_geometry(DataProfile profile) {
+  constexpr std::uint32_t load = 0xe5901000;
+  constexpr std::uint32_t load_next_set = 0xe5901800;
+  constexpr std::uint32_t store = 0xe5802000;
+  constexpr std::uint32_t invalidate_way = 0xee074f56;
+  constexpr std::uint32_t upper_set_offset = 0x4800;
+  constexpr std::uint32_t cached_value = 0x100;
+  constexpr std::uint32_t upper_set_value = 0x200;
+  constexpr std::uint32_t stored_value = 0x300;
+  constexpr std::uint32_t external_value = 0x400;
+  constexpr std::uint32_t postinvalidate_value = 0x500;
+  fixture::Program code;
+  for (const auto word : {load, load_next_set, load, store, invalidate_way, load}) {
+    code.word(word);
+  }
+  fixture::MmuMachine machine(
+      {{.program = code, .modes = {fixture::supervisor_mode}}}, {}, false, {}, profile.cache);
+  constexpr std::uint32_t data_cache_enable = 4;
+  constexpr std::uint32_t cacheable_write_through = 0x00200c3a;
+  constexpr std::uint32_t way1_only = 0xfffd;
+  constexpr std::uint32_t way1_set0 = 0x40000000;
+  machine.context.control |= data_cache_enable;
+  machine.first(32, cacheable_write_through);
+  auto first = std::span(machine.data).subspan(0x4000, 4);
+  auto other = std::span(machine.data).subspan(upper_set_offset, 4);
+  fixture::put(first, cached_value);
+  fixture::put(other, upper_set_value);
+  machine.prepare();
+  auto &core = *machine.core;
+  auto registers = core.registers();
+  registers.r[0] = fixture::MmuMachine::data_virtual;
+  registers.r[2] = stored_value;
+  registers.r[4] = way1_set0;
+  registers.system.data_cache_lockdown = way1_only;
+  core.set_registers(registers);
+  fixture::require(core.run(2).progress.instructions == 2 &&
+                       core.registers().r[1] == upper_set_value,
+                   "Fill both addresses with only way 1 available");
+  fixture::put(first, external_value);
+  const auto expected =
+      profile.cache == armv5::Core::DataCacheProfile::cache_16k ? cached_value : external_value;
+  fixture::require(core.run(2).progress.instructions == 2 && core.registers().r[1] == expected &&
+                       fixture::get(first) == stored_value,
+                   "The upper set exists only at 16KB and a write-through hit reaches RAM");
+  fixture::put(first, postinvalidate_value);
+  fixture::require(core.run(2).progress.instructions == 2 &&
+                       core.registers().r[1] == postinvalidate_value,
+                   "Set/Way invalidate drops the selected write-through line");
+}
 } // namespace
 
 void cache_lifecycle() {
+  constexpr std::array profiles{
+      DataProfile{.cache = armv5::Core::DataCacheProfile::cache_8k, .type = 0x1d112152},
+      DataProfile{.cache = armv5::Core::DataCacheProfile::cache_16k, .type = 0x1d152152}};
+  for (const auto profile : profiles) {
+    data_geometry(profile);
+    for (const bool big : {false, true}) { data_visibility(profile, big); }
+  }
   constexpr std::uint32_t invalidate_all = 0xee070f15;
   constexpr std::uint32_t invalidate_both = 0xee070f17;
   constexpr std::uint32_t invalidate_mva = 0xee070f35;
