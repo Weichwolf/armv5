@@ -83,6 +83,33 @@ struct UnitBuilder {
   }
 };
 
+struct ReusedUnits {
+  std::vector<armv5::NativeSymbols::Symbol> cached;
+  std::shared_ptr<const void> lifetime;
+  std::vector<std::string> names;
+
+  static bool reuse(void *owner, std::string_view name) {
+    auto &self = *static_cast<ReusedUnits *>(owner);
+    if (!std::ranges::contains(self.cached, name, &armv5::NativeSymbols::Symbol::name)) {
+      return false;
+    }
+    self.names.emplace_back(name);
+    return true;
+  }
+
+  static void
+  emit(void * /*owner*/, std::string_view /*name*/, std::span<const std::byte> /*bitcode*/) {
+    throw std::runtime_error("A reused unit was lowered again");
+  }
+
+  static armv5::NativeSymbols finish(void *owner, std::span<const std::string> exports) {
+    auto &self = *static_cast<ReusedUnits *>(owner);
+    fixture::require(exports.size() == 2 && std::ranges::equal(exports, self.names),
+                     "Reused exports must bind in preparation order");
+    return {.symbols = self.cached, .lifetime = self.lifetime, .report = {}};
+  }
+};
+
 void partitioned_binding() {
   constexpr std::uint32_t arm_entry = 0x1000;
   constexpr std::uint32_t thumb_entry = 0x2000;
@@ -118,25 +145,34 @@ void partitioned_binding() {
                                .transitions = transitions,
                                .interrupt_vectors = {}};
   UnitBuilder builder;
+  auto engine = builder.engine;
   const auto native = armv5::Core::compile(
       image, {}, {.owner = &builder, .emit = UnitBuilder::emit, .finish = UnitBuilder::finish});
+  ReusedUnits cache{.cached = builder.symbols, .lifetime = std::move(engine), .names = {}};
+  const auto reused = armv5::Core::compile(image,
+                                           {},
+                                           {.owner = &cache,
+                                            .emit = ReusedUnits::emit,
+                                            .finish = ReusedUnits::finish,
+                                            .reuse = ReusedUnits::reuse});
   const std::array regions{
       armv5::Memory::Region{.address = arm_entry, .bytes = arm_bytes, .executable = true},
       armv5::Memory::Region{.address = thumb_entry, .bytes = thumb_bytes, .executable = true}};
   for (const auto budget : {1U, 2U}) {
+    const auto &prepared = budget == 1 ? native : reused;
     armv5::Core core({.regions = regions});
     core.reset(arm_entry);
     auto registers = core.registers();
     registers.r[1] = thumb_entry | 1;
     core.set_registers(registers);
-    (void)core.install(native, 0);
+    (void)core.install(prepared, 0);
     const auto branch = core.run(budget);
     fixture::require(branch.execution == armv5::ExecutionState::transfer &&
                          branch.progress.instructions == 1 &&
                          core.state().transition == transitions.front() &&
                          (core.registers().cpsr & thumb_bit) != 0,
                      "partitioned ARM unit transfers to the declared Thumb unit");
-    (void)core.install(native, 1);
+    (void)core.install(prepared, 1);
     const auto move = core.run(1);
     fixture::require(move.execution == armv5::ExecutionState::ready &&
                          core.registers().r[0] == value &&

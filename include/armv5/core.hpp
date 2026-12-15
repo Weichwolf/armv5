@@ -207,6 +207,9 @@ struct NativeBuilder {
   void *owner = nullptr;
   void (*emit)(void *owner, std::string_view name, std::span<const std::byte> bitcode) = nullptr;
   NativeSymbols (*finish)(void *owner, std::span<const std::string> exports) = nullptr;
+  // A true result supplies an already validated unit under the given export
+  // name. The consumer also keys its objects by the native target and pipeline.
+  bool (*reuse)(void *owner, std::string_view name) = nullptr;
 };
 
 class NativeImage {
