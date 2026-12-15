@@ -1379,7 +1379,29 @@ struct Core::Impl {
                                              : nullptr;
   }
 
-  RunResult execute(std::uint64_t instructions, std::uint64_t deadline) {
+  void execute_entries(std::uint32_t interrupt_watch) {
+    do {
+      const auto entry = current_entry();
+      if (entry == nullptr) {
+        runtime.signal = static_cast<std::uint32_t>(detail::Signal::unsupported);
+        runtime.address = runtime.r[15];
+        break;
+      }
+      if (!invoke(entry)) { break; }
+      const bool resume = internal_event();
+      if (revoked || !resume) { break; }
+      // Status and exception returns leave native code before any
+      // instruction runs with their new interrupt masks.
+      if ((interrupt_watch & ~runtime.cpsr) != 0) { break; }
+    } while (
+        runtime.signal == static_cast<std::uint32_t>(detail::Signal::exchange) ||
+        (runtime.instructions < runtime.instruction_bound && runtime.cycles < runtime.cycle_bound));
+  }
+
+  RunResult execute(std::uint64_t instructions, std::uint64_t deadline, InterruptLines lines = {}) {
+    constexpr std::uint32_t irq_mask = 0x80;
+    constexpr std::uint32_t fiq_mask = 0x40;
+    const auto interrupt_watch = (lines.irq ? irq_mask : 0U) | (lines.fiq ? fiq_mask : 0U);
     stopped();
     const Progress before{.instructions = runtime.instructions, .base_cycles = runtime.cycles};
     if (instructions == 0 || deadline <= runtime.cycles ||
@@ -1414,6 +1436,9 @@ struct Core::Impl {
     if (continuation.execution == ExecutionState::fault) {
       return {.execution = continuation.execution, .progress = {}, .fault = continuation.fault};
     }
+    if ((interrupt_watch & ~runtime.cpsr) != 0) {
+      return {.execution = ExecutionState::ready, .progress = {}, .fault = {}};
+    }
     runtime.instruction_bound =
         runtime.instructions +
         std::min(instructions, std::numeric_limits<std::uint64_t>::max() - runtime.instructions);
@@ -1421,19 +1446,7 @@ struct Core::Impl {
     runtime.signal = static_cast<std::uint32_t>(detail::Signal::none);
     revoked = false;
     running = true;
-    do {
-      const auto entry = current_entry();
-      if (entry == nullptr) {
-        runtime.signal = static_cast<std::uint32_t>(detail::Signal::unsupported);
-        runtime.address = runtime.r[15];
-        break;
-      }
-      if (!invoke(entry)) { break; }
-      const bool resume = internal_event();
-      if (revoked || !resume) { break; }
-    } while (
-        runtime.signal == static_cast<std::uint32_t>(detail::Signal::exchange) ||
-        (runtime.instructions < runtime.instruction_bound && runtime.cycles < runtime.cycle_bound));
+    execute_entries(interrupt_watch);
     running = false;
     external_entry = false;
     finish();
@@ -1659,6 +1672,10 @@ RunResult Core::run(std::uint64_t instruction_budget) {
 
 RunResult Core::run_until(std::uint64_t base_cycle_deadline) {
   return impl_->execute(std::numeric_limits<std::uint64_t>::max(), base_cycle_deadline);
+}
+
+RunResult Core::run_until(std::uint64_t base_cycle_deadline, InterruptLines lines) {
+  return impl_->execute(std::numeric_limits<std::uint64_t>::max(), base_cycle_deadline, lines);
 }
 
 void Core::request_yield() {

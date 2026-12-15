@@ -539,9 +539,99 @@ void nested_irq_variant_return() {
   }
 }
 
+struct OwnerHorizon {
+  std::uint32_t status_write;
+  armv5::InterruptLines lines;
+  bool opens_line;
+};
+
+void owner_interrupt_horizon(OwnerHorizon expected) {
+  constexpr std::uint32_t flag_z = 0x40000000;
+  fixture::Program program;
+  program.word(fixture::data(4, false, 0, 0, true, 1));
+  program.word(expected.status_write);
+  const auto next = program.pc();
+  program.word(fixture::data(4, false, 0, 0, true, 7));
+  fixture::Machine machine(program);
+  machine.prepare();
+  auto &core = *machine.core;
+  auto registers = core.registers();
+  registers.cpsr |= flag_z;
+  core.set_registers(registers);
+  fixture::require(core.run_until(1, expected.lines).progress ==
+                       armv5::Progress{.instructions = 1, .base_cycles = 1},
+                   "Owner deadline must precede the mask write");
+  const auto before = core.save();
+  const auto retired = expected.opens_line ? 1U : 2U;
+  const auto reference = core.run(retired);
+  const auto deadline = 1 + reference.progress.base_cycles + (expected.opens_line ? 4U : 0U);
+  core.restore(before);
+  const auto result = core.run_until(deadline, expected.lines);
+  const auto ended = core.state();
+  fixture::require(result.execution == armv5::ExecutionState::ready &&
+                       result.progress == reference.progress &&
+                       result.progress.instructions == retired &&
+                       ended.registers.r[0] == (expected.opens_line ? 1U : 8U) &&
+                       ended.registers.r[15] == (expected.opens_line ? next : program.pc()),
+                   "Asserted IRQ or FIQ must stop at its own architectural mask change");
+  core.restore(before);
+  (void)core.run_until(deadline, expected.lines);
+  fixture::require(core.state() == ended, "Owner horizon changed when resuming its exact snapshot");
+  if (expected.opens_line) {
+    fixture::require(core.run_until(deadline, expected.lines).progress == armv5::Progress{} &&
+                         core.state() == ended,
+                     "An eligible owner line must keep the next instruction pending");
+  }
+}
+
+void owner_horizon_thumb_return() {
+  constexpr std::uint32_t thumb_pc = 0x1100;
+  constexpr std::uint32_t irq_eligible_thumb_system = 0x7f;
+  constexpr std::uint16_t thumb_add = 0x3007;
+  fixture::Program caller;
+  caller.word(return_exception);
+  fixture::Program thumb(thumb_pc);
+  thumb.half(thumb_add); // ADD R0,#7.
+  fixture::Modes machine({{.program = caller, .modes = {supervisor_mode}},
+                          {.program = thumb,
+                           .modes = {fixture::system_mode},
+                           .instruction_set = armv5::CodeSpan::InstructionSet::thumb}});
+  auto &core = *machine.core;
+  auto registers = core.registers();
+  registers.r[14] = thumb_pc;
+  registers.spsr = irq_eligible_thumb_system;
+  core.set_registers(registers);
+  const auto initial = core.save();
+  const auto reference = core.run(1);
+  const auto returned = core.state();
+  fixture::require(reference.progress.instructions == 1 && returned.registers.r[15] == thumb_pc &&
+                       returned.registers.cpsr == irq_eligible_thumb_system,
+                   "Owned ARM exception return enters its authored Thumb mode");
+  core.restore(initial);
+  const auto stopped = core.run_until(12, {.irq = true, .fiq = true});
+  fixture::require(
+      stopped.progress == reference.progress && core.state() == returned &&
+          core.interrupt_ready(irq) && !core.interrupt_ready(fiq),
+      "Delivery boundary must follow ARM exception return before the Thumb instruction");
+  fixture::require(core.run(1).progress.instructions == 1 && core.registers().r[0] == 7,
+                   "The pending Thumb instruction remains executable");
+}
+
 }
 
 void interrupts() {
+  constexpr std::uint32_t unmask_irq = 0xe321f053;
+  constexpr std::uint32_t unmask_fiq = 0xe321f093;
+  constexpr std::uint32_t false_unmask_irq = 0x1321f053;
+  for (const auto input :
+       {OwnerHorizon{.status_write = unmask_irq, .lines = {.irq = true}, .opens_line = true},
+        OwnerHorizon{.status_write = unmask_fiq, .lines = {.fiq = true}, .opens_line = true},
+        OwnerHorizon{.status_write = unmask_irq, .lines = {.fiq = true}, .opens_line = false},
+        OwnerHorizon{
+            .status_write = false_unmask_irq, .lines = {.irq = true}, .opens_line = false}}) {
+    owner_interrupt_horizon(input);
+  }
+  owner_horizon_thumb_return();
   asynchronous_entry();
   synchronous_entry();
   data_aborts();

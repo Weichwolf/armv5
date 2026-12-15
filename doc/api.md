@@ -311,6 +311,15 @@ budget or already reached deadline performs no work. Predicated-false instructio
 retire without effects and cost one base cycle. Bounds never affect translation.
 `RunResult::progress` is per-call; `State::progress` is cumulative.
 
+`run_until(deadline, lines)` also returns at the first eligible IRQ or FIQ
+boundary for the asserted lines supplied by the owner. The owner maintains
+those inputs over the grant and delivers eligible interrupts through
+`interrupt()` after inspecting the returned processor state. An already
+eligible line on an installed entry permits a zero-instruction ready
+result. A masked IRQ or FIQ permits continued execution up to the next
+complete boundary where its CPSR mask opens, including on an exception
+return to Thumb.
+
 ARM926 WFI (`MCR p15,0,Rd,c7,c0,4`) waits in `ExecutionState::stopped` at the
 WFI instruction's PC. Per DDI 0198E section 2.3.8, it completes on wake. Sleep
 entry retires no WFI instruction, and repeated runs add no instructions or wait

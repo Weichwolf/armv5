@@ -132,6 +132,11 @@ struct InterruptRequest {
   Kind kind = Kind::irq;
 };
 
+struct InterruptLines {
+  bool irq{};
+  bool fiq{};
+};
+
 struct CallbackBinding {
   enum class Role : std::uint8_t { read, write, swap };
   Role role = Role::read;
@@ -268,6 +273,9 @@ public:
   void set_memory(Memory memory);
   [[nodiscard]] RunResult run(std::uint64_t instruction_budget);
   [[nodiscard]] RunResult run_until(std::uint64_t base_cycle_deadline);
+  // The owner guarantees stable asserted lines until the deadline and
+  // delivers the interrupt after execution returns at an eligible boundary.
+  [[nodiscard]] RunResult run_until(std::uint64_t base_cycle_deadline, InterruptLines lines);
   void request_yield();
   [[nodiscard]] bool interrupt_ready(InterruptRequest request) const;
   void interrupt(InterruptRequest request);
