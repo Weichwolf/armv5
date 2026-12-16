@@ -5,6 +5,7 @@
 #include "support/isa.hpp"
 #include "support/modes.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -120,6 +121,57 @@ void blocks(bool big_endian, bool thumb) {
                    "Direct ARM/Thumb block and doubleword transfers preserve full state/RAM");
   machine.verify_storage();
 }
+
+void word_aligned_doubleword(armv5::CompileOptions::MemoryMode mode,
+                             bool big,
+                             bool check_alignment) {
+  constexpr std::uint32_t entry = 0x1000;
+  constexpr std::uint32_t offset = 4;
+  constexpr std::uint32_t store = 0xe1c020f0; // STRD R2,R3,[R0].
+  constexpr std::uint32_t load = 0xe1c040d0;  // LDRD R4,R5,[R0].
+  constexpr std::uint32_t first = 0x2468ace0;
+  constexpr std::uint32_t second = 0x13579bdf;
+  constexpr std::byte canary{0xcd};
+  fixture::Program code(entry, big);
+  code.word(store);
+  code.word(load);
+  using Alignment = armv5::CompileOptions::DoublewordAlignment;
+  for (const auto alignment : {Alignment::doubleword, Alignment::word}) {
+    fixture::MappedMachine machine(code, 64, mode);
+    std::ranges::fill(machine.ram, canary);
+    auto before = machine.core->registers();
+    before.r[0] = fixture::AddressSpace::data_address + offset;
+    before.r[2] = first;
+    before.r[3] = second;
+    if (big) { before.system.mapping.control |= 0x80; }
+    if (check_alignment) { before.system.mapping.control |= 2; }
+    machine.mapping_ = before.system.mapping;
+    machine.options_.big_endian = big;
+    machine.options_.doubleword_alignment = alignment;
+    machine.core->set_registers(before);
+    machine.prepare();
+    auto expected_ram = machine.ram;
+    const auto result = machine.core->run(2);
+    auto expected = before;
+    if (alignment == Alignment::doubleword) {
+      fixture::require(result.execution == armv5::ExecutionState::fault &&
+                           result.fault.address == before.r[0] &&
+                           result.progress == armv5::Progress{},
+                       "Default LDRD/STRD alignment must refuse before the first store");
+    } else {
+      expected.r[4] = first;
+      expected.r[5] = second;
+      expected.r[15] = entry + 8;
+      fixture::put(std::span(expected_ram).subspan(offset, 4), first, big);
+      fixture::put(std::span(expected_ram).subspan(offset + 4, 4), second, big);
+      fixture::require(result.execution == armv5::ExecutionState::ready &&
+                           result.progress == armv5::Progress{.instructions = 2, .base_cycles = 4},
+                       "A word-aligned doubleword transfer should retire two ordered bus words");
+    }
+    fixture::require(machine.core->registers() == expected && machine.ram == expected_ram,
+                     "Doubleword alignment must preserve precise registers and adjacent bytes");
+  }
+}
 } // namespace
 
 void mapped_accesses() {
@@ -181,5 +233,11 @@ void mapped_accesses() {
   }
   for (const bool big_endian : {false, true}) {
     for (const bool thumb : {false, true}) { blocks(big_endian, thumb); }
+    using Mode = armv5::CompileOptions::MemoryMode;
+    for (const auto mode : {Mode::exact, Mode::direct}) {
+      for (const bool check_alignment : {false, true}) {
+        word_aligned_doubleword(mode, big_endian, check_alignment);
+      }
+    }
   }
 }

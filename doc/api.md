@@ -181,10 +181,13 @@ Prepared variants support the M, A, C, B, S, R, V, RR and L4 control bits. With 
 unaligned word/halfword accesses take Data Abort before any memory access or writeback;
 byte accesses remain allowed. The first unaligned transfer address is recorded in
 FAR and DFSR becomes 1; IFSR is preserved. An alignment abort retires no instruction
-and charges the ordinary three-cycle exception entry. Doubleword transfers retain
-the ARMv5 requirement for eight-byte alignment; a word-aligned but non-doubleword-
-aligned operand remains an explicit unpredictable-access refusal. With A clear,
-legacy rotation/alignment behavior is unchanged.
+and charges the ordinary three-cycle exception entry. By default, LDRD and STRD
+require eight-byte alignment. An explicit `CompileOptions::doubleword_alignment`
+of `DoublewordAlignment::word` selects the ARMv5TE implementation option that
+allows both transfers at four-byte-aligned addresses. The prepared-image identity
+includes the profile. Smaller alignments still enter Data Abort for a set A bit
+and remain explicit unpredictable-access refusals for a clear A bit.
+[ARM ARM, D15-2576](https://documentation-service.arm.com/static/5f8daeb7f86e16515cdb8c4e#page=2576)
 
 L4 inhibits instruction-set exchange for LDR/LDM to PC and Thumb POP PC, including
 successful callbacks that request yield. BX/BLX and SPSR exception returns retain
