@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <type_traits>
 #include <vector>
 
@@ -114,10 +115,14 @@ using FaultSite = NativeSymbols::Site;
 struct Native {
   std::shared_ptr<const Image> image;
   std::vector<Entry> entries;
+  std::vector<CodeTransition> transitions;
   std::vector<FaultSite> fault_sites;
   std::vector<TextRange> text_ranges;
   PreparationReport report;
   std::shared_ptr<const void> lifetime;
+
+  [[nodiscard]] std::span<const CodeTransition> transitions_at(std::uint32_t variant,
+                                                               std::uint32_t address) const;
 };
 
 [[nodiscard]] Native native_bind(std::shared_ptr<const Image> image, const NativeSymbols &symbols);

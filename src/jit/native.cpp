@@ -37,6 +37,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -185,14 +186,31 @@ void validate_fault_map(Native &native) {
 
 } // namespace
 
+std::span<const CodeTransition> Native::transitions_at(std::uint32_t variant,
+                                                       std::uint32_t address) const {
+  const auto key = std::pair{variant, address};
+  const auto first = std::ranges::partition_point(transitions, [key](const auto &edge) {
+    return std::pair{edge.source_variant, edge.address} < key;
+  });
+  const auto last = std::ranges::find_if(first, transitions.end(), [key](const auto &edge) {
+    return std::pair{edge.source_variant, edge.address} != key;
+  });
+  return {first, last};
+}
+
 Native native_bind(std::shared_ptr<const Image> image, const NativeSymbols &symbols) {
   Native result{
       .image = std::move(image),
       .entries = {},
+      .transitions = {},
       .fault_sites = {symbols.fault_map.sites.begin(), symbols.fault_map.sites.end()},
       .text_ranges = {symbols.fault_map.text_ranges.begin(), symbols.fault_map.text_ranges.end()},
       .report = symbols.report,
       .lifetime = symbols.lifetime};
+  result.transitions = result.image->transitions;
+  std::ranges::stable_sort(result.transitions, {}, [](const CodeTransition &edge) {
+    return std::pair{edge.source_variant, edge.address};
+  });
   result.report.identity = result.image->identity;
   for (const auto &name : result.image->exports) {
     const NativeSymbols::Symbol *found = nullptr;
