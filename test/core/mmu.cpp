@@ -712,8 +712,11 @@ void fetch_permission_transition() {
                          .mapping = machine.mapping()},
       armv5::CodeVariant{
           .id = 1, .spans = machine.spans, .entries = machine.entries, .mapping = denied}};
-  const std::array transitions{armv5::CodeTransition{
-      .source_variant = 0, .destination_variant = 1, .address = transition_entry}};
+  const std::array transitions{
+      armv5::CodeTransition{
+          .source_variant = 0, .destination_variant = 0, .address = transition_entry},
+      armv5::CodeTransition{
+          .source_variant = 0, .destination_variant = 1, .address = transition_entry}};
   const armv5::CodeImage image{.identity = "authored-fetch-permission-transition",
                                .variants = variants,
                                .layouts = {},
@@ -728,9 +731,9 @@ void fetch_permission_transition() {
   machine.core->set_registers(registers);
   (void)machine.core->install(native, 0);
   (void)machine.core->run(1);
-  fixture::require(
-      machine.core->run(1).execution == armv5::ExecutionState::transfer,
-      "a domain change leaves the executable source regime through a declared transition");
+  fixture::require(machine.core->run(1).execution == armv5::ExecutionState::transfer &&
+                       machine.core->state().transition == transitions.back(),
+                   "a domain change selects the matching mapping among transitions to the same PC");
   (void)machine.core->install(native, 1);
   const auto result = machine.core->run_until(6);
   registers = machine.core->registers();

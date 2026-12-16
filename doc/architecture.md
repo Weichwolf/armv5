@@ -166,7 +166,9 @@ instruction effects. Installation peeks translations without filling the TLB or
 calling I/O. Code changes through translated aliases and physical remaps revoke
 bindings. Unified TLB state and lockdown continuation belong to snapshots, not
 ordinary state inspection. TLB invalidation revokes M=1 bindings through declared
-transitions.
+transitions. The native binding indexes declarations by source variant and target
+address. Selection still checks the live CP15 mapping for each candidate at that
+address.
 
 Exact preparation emits checked and fetch-qualified mode/state units. Cold
 qualification consults the actual unified TLB without filling it or calling I/O:

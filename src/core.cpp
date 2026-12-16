@@ -254,12 +254,18 @@ struct Core::Impl {
            declared_address(binding->image->variants[variant_index], address, mode, thumb);
   }
 
+  [[nodiscard]] std::span<const CodeTransition> pending_transitions() const {
+    if (binding->transitions.empty()) { return {}; }
+    const auto variant = binding->image->variants[variant_index].id;
+    return binding->transitions_at(variant, runtime.r[15]);
+  }
+
   [[nodiscard]] bool exchange_transfers_variant() const {
     const auto mode = runtime.cpsr & mode_bits;
     const bool thumb = (runtime.cpsr & thumb_bit) != 0;
     const auto address = runtime.r[15];
     if (declared_address(address, mode, thumb)) { return false; }
-    return std::ranges::any_of(binding->image->transitions, [&](const CodeTransition &transition) {
+    return std::ranges::any_of(pending_transitions(), [&](const CodeTransition &transition) {
       const auto *destination = transition_destination(transition);
       return destination != nullptr && declared_address(*destination, address, mode, thumb);
     });
@@ -295,8 +301,8 @@ struct Core::Impl {
     const auto status = runtime.cpsr;
     const auto local =
         declared_address(runtime.r[15], status & mode_bits, (status & thumb_bit) != 0);
-    const auto &transitions = binding->image->transitions;
-    if (!local && std::ranges::any_of(transitions, [this](const CodeTransition &transition) {
+    if (!local &&
+        std::ranges::any_of(pending_transitions(), [this](const CodeTransition &transition) {
           return transition_matches(transition);
         })) {
       return detail::Signal::transfer;
@@ -1386,7 +1392,7 @@ struct Core::Impl {
     if (runtime.signal == static_cast<std::uint32_t>(detail::Signal::mapping_change) ||
         runtime.signal == static_cast<std::uint32_t>(detail::Signal::changed) ||
         runtime.signal == static_cast<std::uint32_t>(detail::Signal::transfer)) {
-      for (const auto &transition : binding->image->transitions) {
+      for (const auto &transition : pending_transitions()) {
         if (transition_matches(transition)) {
           publish_transfer(transition);
           return;
