@@ -147,11 +147,13 @@ struct CompileOptions {
   static constexpr std::uint32_t supervisor_mode = 0x13;
   enum class InstructionSet : std::uint8_t { arm, thumb };
   enum class MemoryMode : std::uint8_t { exact, direct };
+  enum class DoublewordAlignment : std::uint8_t { doubleword, word };
   InstructionSet instruction_set = InstructionSet::arm;
   bool big_endian = false;
   std::uint32_t processor_mode = supervisor_mode; // One CPSR mode per prepared unit.
   std::vector<CallbackBinding> callbacks;
   MemoryMode memory_mode = MemoryMode::exact;
+  DoublewordAlignment doubleword_alignment = DoublewordAlignment::doubleword;
 };
 
 struct PreparationReport {

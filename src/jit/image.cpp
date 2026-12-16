@@ -90,6 +90,7 @@ Bytes input_bytes(const CodeImage &input, const CompileOptions &options) {
   out.number(static_cast<std::uint64_t>(options.big_endian));
   out.number(options.processor_mode);
   out.number(static_cast<unsigned>(options.memory_mode));
+  out.number(static_cast<unsigned>(options.doubleword_alignment));
   out.number(options.callbacks.size());
   for (const auto &callback : options.callbacks) {
     out.number(static_cast<unsigned>(callback.role));
@@ -330,6 +331,10 @@ Image describe(const CodeImage &input, const CompileOptions &options) {
   if (static_cast<unsigned>(options.memory_mode) >
       static_cast<unsigned>(CompileOptions::MemoryMode::direct)) {
     refuse(input.identity, 0, "invalid prepared memory mode");
+  }
+  if (static_cast<unsigned>(options.doubleword_alignment) >
+      static_cast<unsigned>(CompileOptions::DoublewordAlignment::word)) {
+    refuse(input.identity, 0, "invalid prepared doubleword alignment");
   }
   validate_callbacks(input.identity, options);
   Image result;

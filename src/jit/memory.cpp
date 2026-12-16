@@ -544,7 +544,15 @@ void Lowering::memory(const Instruction &instruction, Values &values) {
   access_count_ = plan.count;
   alignment(values, address, plan.width);
   if (plan.extra && plan.width > 1) {
-    guard(ir_.CreateICmpEQ(ir_.CreateAnd(address, c32(plan.count == 2 ? 7 : 1)), c32(0)),
+    constexpr std::uint32_t word_mask = 3;
+    constexpr std::uint32_t doubleword_mask = 7;
+    constexpr std::uint32_t halfword_mask = 1;
+    const auto pair_mask =
+        image_.options.doubleword_alignment == CompileOptions::DoublewordAlignment::word
+            ? word_mask
+            : doubleword_mask;
+    const auto mask = plan.count == 2 ? pair_mask : halfword_mask;
+    guard(ir_.CreateICmpEQ(ir_.CreateAnd(address, c32(mask)), c32(0)),
           values,
           Signal::unsupported,
           address);

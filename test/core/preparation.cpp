@@ -97,6 +97,16 @@ void artifact_cache() {
         (void)armv5::Core::load(image, {.big_endian = true, .callbacks = {}}, semantic.artifact());
       },
       "digest mismatch");
+  using Alignment = armv5::CompileOptions::DoublewordAlignment;
+  const armv5::CompileOptions word_aligned{.callbacks = {},
+                                           .doubleword_alignment = Alignment::word};
+  const auto word_image = armv5::Core::lower(image, word_aligned);
+  const auto word_loaded = armv5::Core::load(image, word_aligned, word_image.artifact());
+  fixture::require(std::ranges::equal(word_image.artifact(), word_loaded.artifact()),
+                   "Word-aligned artifact identity changed on load");
+  rejected([&] { (void)armv5::Core::load(image, word_aligned, semantic.artifact()); },
+           "digest mismatch");
+  rejected([&] { (void)armv5::Core::load(image, {}, word_image.artifact()); }, "digest mismatch");
   rejected([&] { (void)armv5::Core::load(image, {}, semantic.artifact().first(8)); }, "artifact");
   rejected([&] { (void)armv5::Core::bind(loaded, {}); }, "missing native export");
   machine.code[0] ^= std::byte{1};
