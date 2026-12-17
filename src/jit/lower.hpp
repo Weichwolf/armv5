@@ -170,7 +170,8 @@ private:
   Values observable_values(Values values);
   llvm::Value *decrement_flags(llvm::Value *status, llvm::Value *result);
   [[nodiscard]] std::optional<unsigned> loop_counter(const Block &body) const;
-  void loop_grant(const Block &body);
+  void loop_grant(Block &body);
+  void stable_poll_grant(Block &body);
   void materialize(const Values &input);
   void exit(const Values &values, Signal signal, llvm::Value *address);
   void finish_exit(const Values &values, llvm::Value *signal, llvm::Value *address);

@@ -389,7 +389,8 @@ region can alias prepared code, and unsafe writes retain dynamic invalidation.
 Storage shared with other threads/cores requires consumer-owned synchronization
 or callbacks; the core owns no multi-core scheduler or peripheral model.
 
-Io callbacks run synchronously and do not throw. False is an explicit fault.
+Io callbacks run synchronously and do not throw. An ordinary access refusal is
+an explicit fault.
 Byte stores, halfword stores and byte swaps deliver zero-extended operands of
 the access width. The core uses the low bits of read and swap results.
 Callbacks may inspect the exact prefix and call `request_yield`; a yield completes
@@ -400,6 +401,18 @@ Callback bindings replace an Io role with a symbol in consumer-linked IR; the
 bitcode declares the corresponding Io function signature. The consumer test
 `test/core/consumer.cpp` demonstrates artifact loading, linked callback IR and
 native binding without any private core headers.
+
+Opt-in `CompileOptions::stable_polling` admits full turns of an ARM word-read,
+immediate test and conditional backedge in Exact images with ordinary callback
+roles. `Io::read_stable_word` receives the physical address, the absolute first
+read issue cycle, the turn period and the number of requested turns. Success
+certifies that every requested read would succeed with the supplied numeric value
+and have no guest-visible effects. The offer itself must not mutate the core or
+device, including a yield. The owner grants execution only through its known
+interrupt and device deadlines. A declined or nonlooping offer retains ordinary
+read and fault behavior. Mapped polling requires an already resident permitted
+uncacheable, unbuffered translation and verified instruction fetch. Both the
+instruction bound and the cycle bound apply to the entire folded prefix.
 
 Preparation/install failures throw `std::runtime_error` with guest context.
 Invalid owner initialization throws `std::invalid_argument`; reentry throws

@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "armv5/core.hpp"
+#include "armv5/memory.hpp"
+#include "support/isa.hpp"
+#include "support/mmu.hpp"
+#include "support/modes.hpp"
+
+#include <array>
+#include <cstdint>
+
+namespace {
+constexpr auto entry = 0x1000U;
+constexpr auto io_base = 0x20000U;
+constexpr auto io_offset = 12U;
+constexpr auto ready_bit = 0x40U;
+constexpr auto waiting_value = 0xa2U;
+constexpr auto sign_bit = 0x80000000U;
+constexpr auto carry_bit = 0x20000000U;
+constexpr auto status_register = 3U;
+constexpr auto base_register = 7U;
+constexpr std::uint64_t turn_cycles = 5;
+constexpr std::uint64_t turn_instructions = 3;
+constexpr std::uint64_t turns = 17;
+constexpr auto wait_cycles = turn_cycles * turns;
+constexpr auto wait_instructions = turn_instructions * turns;
+
+struct Device {
+  const armv5::Core *core{};
+  std::array<std::uint64_t, turns + 1> issues{};
+  unsigned int reads{};
+  std::uint64_t folded{};
+  bool offer{};
+  std::uint32_t poll_pc = entry;
+  std::uint32_t physical_base = io_base;
+  std::uint64_t prologue{};
+  bool wait_until_clear{};
+
+  [[nodiscard]] std::uint32_t value_at(std::uint64_t cycle) const {
+    const bool waiting = cycle < prologue + wait_cycles;
+    const auto bit = wait_until_clear ? sign_bit : ready_bit;
+    return waiting_value | (waiting == wait_until_clear ? bit : 0U);
+  }
+
+  static bool
+  read(void *owner, std::uint32_t address, unsigned int width, std::uint32_t &value) noexcept {
+    auto &device = *static_cast<Device *>(owner);
+    if (address != device.physical_base + io_offset || width != sizeof(value) ||
+        device.reads == device.issues.size()) {
+      return false;
+    }
+    const auto state = device.core->state();
+    if (state.registers.r.back() != device.poll_pc) { return false; }
+    device.issues[device.reads++] = state.progress.base_cycles;
+    value = device.value_at(state.progress.base_cycles);
+    return true;
+  }
+
+  static bool
+  read_stable(void *owner, armv5::StableWordRead request, std::uint32_t &value) noexcept {
+    auto &device = *static_cast<Device *>(owner);
+    const auto boundary = device.prologue + wait_cycles;
+    if (!device.offer || request.address != device.physical_base + io_offset ||
+        request.turn_cycles != turn_cycles || request.first_cycle >= boundary ||
+        request.turns > (boundary - request.first_cycle) / turn_cycles) {
+      return false;
+    }
+    device.folded += request.turns;
+    value = device.value_at(request.first_cycle);
+    return true;
+  }
+};
+
+void verify(bool split, bool offer, bool prefix = false) {
+  fixture::Program program(entry);
+  constexpr unsigned int prologue_register = 8;
+  constexpr unsigned int prologue_result = 13;
+  if (prefix) {
+    program.word(fixture::data(13, false, prologue_register, 0, true, prologue_result));
+  }
+  const auto poll_pc = program.pc();
+  constexpr unsigned int tst = 8;
+  program.word(fixture::transfer(true, false, status_register, base_register, io_offset));
+  program.word(fixture::data(tst, true, 0, status_register, true, ready_bit));
+  program.word(fixture::branch(program.pc(), fixture::BranchTarget{.address = poll_pc}, 0));
+  const auto leave = program.pc();
+  program.word(fixture::data(13, false, 1, 0, true, 9));
+  Device device{.offer = offer, .poll_pc = poll_pc, .prologue = prefix ? 1U : 0U};
+  fixture::Machine machine(
+      program,
+      4096,
+      {.owner = &device, .read = Device::read, .read_stable_word = Device::read_stable});
+  device.core = machine.core.get();
+  auto registers = machine.core->registers();
+  constexpr std::uint32_t initial_flags = 0x30000000U;
+  constexpr std::uint32_t zero_set = 0x40000000U;
+  constexpr std::uint32_t non_flags = 0x0fffffffU;
+  registers.cpsr = (registers.cpsr & non_flags) | initial_flags;
+  registers.r[base_register] = io_base;
+  machine.registers(registers);
+  machine.prepare({.callbacks = {}, .stable_polling = true});
+  if (split) {
+    for (unsigned int step = 1; step < turns; ++step) {
+      const auto result = machine.core->run_until(step * turn_cycles);
+      fixture::require(result.progress ==
+                           armv5::Progress{.instructions = 3, .base_cycles = turn_cycles},
+                       "A full waiting turn must spend three instructions and five base cycles");
+    }
+  }
+  const auto stop = device.prologue + wait_cycles;
+  const auto waiting = machine.core->run_until(stop);
+  fixture::require(waiting.execution == armv5::ExecutionState::ready &&
+                       machine.core->state().progress ==
+                           armv5::Progress{.instructions = device.prologue + wait_instructions,
+                                           .base_cycles = stop} &&
+                       machine.core->registers().r.back() == poll_pc &&
+                       machine.core->registers().r[status_register] == waiting_value &&
+                       machine.core->registers().cpsr == (registers.cpsr | zero_set),
+                   "The polled value, CPSR or exact looping prefix differs");
+  const auto complete = machine.core->run_until(stop + 3);
+  fixture::require(complete.progress == armv5::Progress{.instructions = 3, .base_cycles = 3} &&
+                       machine.core->registers().r.back() == leave &&
+                       machine.core->registers().r[status_register] ==
+                           (waiting_value | ready_bit) &&
+                       machine.core->registers().cpsr == registers.cpsr &&
+                       device.reads + device.folded == turns + 1,
+                   "The first ready value must preserve the three-instruction exit and flags");
+  if (prefix) {
+    fixture::require(machine.core->registers().r[prologue_register] == prologue_result,
+                     "The native fold re-executed the prologue");
+  }
+  if (!split && offer) {
+    // The forward-admitted prologue can carry the first whole turn into its
+    // existing fast block. The first backedge enters the stable poll grant.
+    const auto ordinary_turns = prefix ? 1U : 0U;
+    fixture::require(device.folded == turns - ordinary_turns &&
+                         device.reads == ordinary_turns + 1 &&
+                         device.issues[ordinary_turns] == stop,
+                     "The native block failed to coalesce the admitted stable reads");
+    if (prefix) {
+      fixture::require(device.issues[0] == 1, "The forward entry changed its first bus cycle");
+    }
+  } else {
+    fixture::require(device.folded == 0, "An uncertified poll iteration was skipped");
+    for (unsigned int step = 0; step <= turns; ++step) {
+      fixture::require(device.issues[step] == step * turn_cycles,
+                       "Callback issue differs with the requested bound");
+    }
+  }
+}
+
+void verify_rotated_test() {
+  fixture::Program program(entry);
+  constexpr unsigned int tst = 8;
+  constexpr unsigned int rotate_two_and_value_two = 0x102;
+  program.word(fixture::transfer(true, false, status_register, base_register, io_offset));
+  program.word(fixture::data(tst, true, 0, status_register, true, rotate_two_and_value_two));
+  program.word(fixture::branch(program.pc(), {.address = entry}, 1));
+  const auto leave = program.pc();
+  program.word(fixture::data(13, false, 1, 0, true, 9));
+  Device device{.offer = true, .wait_until_clear = true};
+  fixture::Machine machine(
+      program,
+      4096,
+      {.owner = &device, .read = Device::read, .read_stable_word = Device::read_stable});
+  device.core = machine.core.get();
+  auto registers = machine.core->registers();
+  registers.r[base_register] = io_base;
+  machine.registers(registers);
+  machine.prepare({.callbacks = {}, .stable_polling = true});
+  constexpr auto stop = wait_cycles;
+  (void)machine.core->run_until(stop);
+  auto actual = machine.core->registers();
+  fixture::require(actual.r.back() == entry &&
+                       actual.r[status_register] == (waiting_value | sign_bit) &&
+                       actual.cpsr == (registers.cpsr | sign_bit | carry_bit) &&
+                       device.folded == turns && device.reads == 0,
+                   "Rotated TST with BNE must retain signed result and shifter carry");
+  (void)machine.core->run_until(stop + 3);
+  actual = machine.core->registers();
+  constexpr auto zero_bit = 0x40000000U;
+  fixture::require(actual.r.back() == leave && actual.r[status_register] == waiting_value &&
+                       actual.cpsr == (registers.cpsr | carry_bit | zero_bit) &&
+                       device.reads == 1 && device.issues[0] == stop,
+                   "Rotated TST exits BNE when the sign bit clears");
+}
+
+void verify_mapped_poll() {
+  constexpr std::uint32_t device_virtual = 0x04000000;
+  constexpr std::uint32_t device_physical = 0x00500000;
+  constexpr std::uint32_t ordinary_section = 0x00500c12;
+  constexpr auto section = device_virtual >> 20;
+  constexpr unsigned int tst = 8;
+  fixture::Program program(entry);
+  program.word(fixture::transfer(true, false, status_register, base_register, io_offset));
+  program.word(fixture::data(tst, true, 0, status_register, true, ready_bit));
+  program.word(fixture::branch(program.pc(), fixture::BranchTarget{.address = entry}, 0));
+  const auto leave = program.pc();
+  program.word(fixture::data(13, false, 1, 0, true, 9));
+  Device device{.offer = true, .physical_base = device_physical};
+  fixture::MmuMachine machine(
+      {{.program = program, .modes = {fixture::supervisor_mode}}},
+      {},
+      false,
+      {.owner = &device, .read = Device::read, .read_stable_word = Device::read_stable});
+  device.core = machine.core.get();
+  machine.first(section, ordinary_section);
+  const std::array variants{armv5::CodeVariant{
+      .id = 0, .spans = machine.spans, .entries = machine.entries, .mapping = machine.mapping()}};
+  const std::array layouts{armv5::VariantLayout{.variant = 0, .regions = machine.layout}};
+  const auto image = armv5::Core::compile({.identity = "authored-mapped-poll",
+                                           .variants = variants,
+                                           .layouts = layouts,
+                                           .transitions = {},
+                                           .interrupt_vectors = {}},
+                                          {.callbacks = {}, .stable_polling = true});
+  auto registers = machine.core->registers();
+  registers.system.mapping = machine.mapping();
+  registers.r.back() = entry;
+  registers.r[base_register] = device_virtual;
+  machine.core->set_registers(registers);
+  static_cast<void>(machine.core->install(image, 0));
+  const auto first = machine.core->run_until(turn_cycles);
+  fixture::require(first.progress ==
+                           armv5::Progress{.instructions = 3, .base_cycles = turn_cycles} &&
+                       device.reads == 1 && device.folded == 0,
+                   "A cold device entry must perform the original TLB lookup and read");
+  const auto stop = wait_cycles;
+  const auto steady = machine.core->run_until(stop);
+  const auto finish = machine.core->run_until(stop + 3);
+  fixture::require(steady.progress ==
+                           armv5::Progress{.instructions = wait_instructions - turn_instructions,
+                                           .base_cycles = stop - turn_cycles} &&
+                       finish.progress == armv5::Progress{.instructions = 3, .base_cycles = 3} &&
+                       machine.core->registers().r.back() == leave && device.reads == 2 &&
+                       device.folded == turns - 1 && device.issues[1] == stop,
+                   "Cached translation did not preserve the stable native poll or its ready exit");
+}
+} // namespace
+
+void stable_polling() {
+  verify(false, false);
+  verify(true, true);
+  verify(false, true);
+  verify(false, true, true);
+  verify_rotated_test();
+  verify_mapped_poll();
+}
