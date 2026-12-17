@@ -388,6 +388,7 @@ int main() {
     interrupts();
     call_returns();
     counted_loops();
+    stable_polling();
     system_lifecycle();
     tcm_lifecycle();
     control_lifecycle();

@@ -18,6 +18,7 @@ void processor_modes();
 void interrupts();
 void call_returns();
 void counted_loops();
+void stable_polling();
 void system_lifecycle();
 void tcm_lifecycle();
 void memory_control();

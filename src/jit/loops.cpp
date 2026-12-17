@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "lower.hpp"
+#include "runtime.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
@@ -91,8 +93,12 @@ Values Lowering::observable_values(Values values) {
   return values;
 }
 
-void Lowering::loop_grant(const Block &body) {
+void Lowering::loop_grant(Block &body) {
   if (translations_ != nullptr && !verified_fetch_) { return; }
+  if (image_.options.stable_polling && !thumb_ && !direct_mode_ &&
+      image_.options.callbacks.empty()) {
+    stable_poll_grant(body);
+  }
   const auto counter = loop_counter(body);
   if (!counter) { return; }
   const auto initial = body.head.values;
@@ -151,4 +157,70 @@ void Lowering::loop_grant(const Block &body) {
   edge(values, code_[body.end - 1].next());
   ir_.SetInsertPoint(fallback);
 }
+
+void Lowering::stable_poll_grant(Block &body) {
+  constexpr std::uint32_t load_mask = 0xff700000;
+  constexpr std::uint32_t load_word = 0xe5100000;
+  constexpr std::uint32_t test_mask = 0xfff0f000;
+  constexpr std::uint32_t tst_immediate = 0xe3100000;
+  constexpr unsigned int registers_mask = 15;
+  constexpr unsigned int address_bits = 16;
+  constexpr unsigned int destination_bits = 12;
+  constexpr std::uint32_t offset_mask = 0xfff;
+  constexpr std::uint32_t up = 1U << 23;
+  constexpr unsigned int steps = 3;
+  if (body.end - body.first != steps) { return; }
+  const auto &load_op = code_[body.first];
+  const auto &test_op = code_[body.first + 1];
+  const auto &branch = code_[body.end - 1];
+  const auto predicate = branch.word >> condition_shift;
+  const auto base = (load_op.word >> address_bits) & registers_mask;
+  const auto destination = (load_op.word >> destination_bits) & registers_mask;
+  if (load_op.operation != Operation::single || (load_op.word & load_mask) != load_word ||
+      test_op.operation != Operation::alu || (test_op.word & test_mask) != tst_immediate ||
+      ((test_op.word >> address_bits) & registers_mask) != destination || base == destination ||
+      base == registers_mask || destination == registers_mask ||
+      branch.operation != Operation::branch || branch.link || branch.exchange ||
+      branch.target != load_op.pc || predicate > 1) {
+    return;
+  }
+
+  const auto initial = body.head.values;
+  auto *turns = ir_.CreateUDiv(ir_.CreateSub(instruction_bound_, initial.instructions), c64(steps));
+  auto *cycles = ir_.CreateUDiv(ir_.CreateSub(cycle_bound_, initial.cycles), c64(body.cycles));
+  turns = ir_.CreateIntrinsic(llvm::Intrinsic::umin, {ir_.getInt64Ty()}, {turns, cycles});
+  auto *enough =
+      ir_.CreateAnd(ir_.CreateICmpUGE(turns, c64(2)),
+                    ir_.CreateAnd(ir_.CreateICmpULT(initial.instructions, instruction_bound_),
+                                  ir_.CreateICmpULT(initial.cycles, cycle_bound_)));
+  auto *callback = load(ir_.getPtrTy(), offsetof(Runtime, poll_word));
+  auto *offer = block("poll.offer");
+  auto *fallback = block("poll.ordinary");
+  cold_branch(ir_.CreateAnd(enough, ir_.CreateIsNotNull(callback)), offer, fallback);
+  ir_.SetInsertPoint(offer);
+  materialize(initial);
+  const auto offset = load_op.word & offset_mask;
+  auto *address = (load_op.word & up) != 0 ? ir_.CreateAdd(initial.r[base], c32(offset))
+                                           : ir_.CreateSub(initial.r[base], c32(offset));
+  auto *type = llvm::FunctionType::get(
+      ir_.getInt64Ty(),
+      {ir_.getPtrTy(), ir_.getInt32Ty(), ir_.getInt64Ty(), ir_.getInt64Ty()},
+      false);
+  auto *read = ir_.CreateCall(type, callback, {runtime_, address, c64(body.cycles), turns});
+  auto final = initial;
+  final.r[destination] = ir_.CreateTrunc(read, ir_.getInt32Ty());
+  alu(test_op, final);
+  auto *folded = block("poll.folded");
+  cold_branch(ir_.CreateAnd(condition(predicate, final.status),
+                            ir_.CreateICmpEQ(ir_.CreateLShr(read, c64(32)), c64(0))),
+              folded,
+              fallback);
+  ir_.SetInsertPoint(folded);
+  final.instructions = ir_.CreateAdd(initial.instructions, ir_.CreateMul(turns, c64(steps)));
+  final.cycles = ir_.CreateAdd(initial.cycles, ir_.CreateMul(turns, c64(body.cycles)));
+  final.r[15] = c32(load_op.pc);
+  jump(body.head, final);
+  ir_.SetInsertPoint(fallback);
+}
+
 } // namespace armv5::detail

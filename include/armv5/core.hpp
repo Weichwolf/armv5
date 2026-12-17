@@ -154,6 +154,8 @@ struct CompileOptions {
   std::vector<CallbackBinding> callbacks;
   MemoryMode memory_mode = MemoryMode::exact;
   DoublewordAlignment doubleword_alignment = DoublewordAlignment::doubleword;
+  // Enable prepared ARM polling grants through the optional Io certification.
+  bool stable_polling = false;
 };
 
 struct PreparationReport {

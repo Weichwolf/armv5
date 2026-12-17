@@ -180,6 +180,7 @@ struct Core::Impl {
     runtime.invalidate = &invalidate;
     runtime.invalidate_code = &invalidate_code;
     runtime.cache_operation = &cache_operation;
+    if (io.read_stable_word != nullptr) { runtime.poll_word = &poll_word; }
     rebind(memory);
   }
 
@@ -692,6 +693,46 @@ struct Core::Impl {
                               .operation = operation,
                               .value = value,
                               .replacement = replacement});
+  }
+
+  static std::uint64_t poll_word(detail::Runtime *runtime,
+                                 std::uint32_t address,
+                                 std::uint64_t turn_cycles,
+                                 std::uint64_t turns) noexcept {
+    const detail::Escape::Suspend suspension;
+    constexpr unsigned int width = sizeof(std::uint32_t);
+    constexpr std::uint32_t alignment_mask = width - 1;
+    auto &owner = *static_cast<Impl *>(runtime->owner);
+    if ((address & alignment_mask) != 0 || owner.io.read == nullptr) { return access_failure; }
+
+    if ((runtime->system.mapping.control & 1U) != 0) {
+      const auto mva = detail::Mmu::modified(runtime->system.mapping, address);
+      const auto *entry = owner.mmu.find(mva);
+      if (entry == nullptr) { return access_failure; }
+      const auto cached =
+          detail::Mmu::permissions(runtime->system,
+                                   *entry,
+                                   mva,
+                                   {.privileged = (runtime->cpsr & mode_bits) != detail::user_mode,
+                                    .writing = false,
+                                    .commit = false});
+      if (cached.status != detail::Mmu::Status::ready || cached.attributes != 0 ||
+          cached.available < width) {
+        return access_failure;
+      }
+      address = cached.physical;
+    }
+    const auto storage = owner.storage_address(address, false);
+    if (storage.space != Memory::Space::bus ||
+        owner.region(storage.relative, width, storage.space) != nullptr) {
+      return access_failure;
+    }
+    std::uint32_t value{};
+    const StableWordRead request{.address = address,
+                                 .first_cycle = runtime->cycles,
+                                 .turn_cycles = turn_cycles,
+                                 .turns = turns};
+    return owner.io.read_stable_word(owner.io.owner, request, value) ? value : access_failure;
   }
 
   struct TableReader {

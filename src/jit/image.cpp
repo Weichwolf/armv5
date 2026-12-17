@@ -91,6 +91,7 @@ Bytes input_bytes(const CodeImage &input, const CompileOptions &options) {
   out.number(options.processor_mode);
   out.number(static_cast<unsigned>(options.memory_mode));
   out.number(static_cast<unsigned>(options.doubleword_alignment));
+  out.number(static_cast<std::uint64_t>(options.stable_polling));
   out.number(options.callbacks.size());
   for (const auto &callback : options.callbacks) {
     out.number(static_cast<unsigned>(callback.role));
