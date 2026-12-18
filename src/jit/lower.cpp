@@ -1051,8 +1051,11 @@ void Lowering::emit() {
             initial.r[15]);
       jump(destination, initial);
     } else {
-      incoming(destination, initial, entry);
-      dispatch->addCase(ir_.getInt32(code_[index].pc), destination.block);
+      // Transfer the register state only on the selected switch edge.
+      auto *arrival = block("dispatch.state");
+      dispatch->addCase(ir_.getInt32(code_[index].pc), arrival);
+      ir_.SetInsertPoint(arrival);
+      jump(destination, initial);
     }
   }
   ir_.SetInsertPoint(unknown);
