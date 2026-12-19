@@ -1246,7 +1246,7 @@ struct Core::Impl {
         return {.size = available};
       }
       const auto relative = storage.relative - region->address;
-      available = std::min(available, region->bytes.size() - relative);
+      available = std::min<std::uint64_t>(available, region->bytes.size() - relative);
       readable &= region->readable;
       writable &= region->writable;
       if (!readable && !writable) { return {.size = available}; }
@@ -1335,7 +1335,8 @@ struct Core::Impl {
           view_ready = false;
           break;
         }
-        offset += std::min(piece.size, span.bytes.size() - offset);
+        const auto count = std::min<std::uint64_t>(piece.size, span.bytes.size() - offset);
+        offset += static_cast<std::size_t>(count);
       }
     }
     if (!view_ready) { view.clear(); }

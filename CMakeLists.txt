@@ -6,6 +6,9 @@ find_package(LLVM REQUIRED CONFIG)
 if(NOT LLVM_VERSION_MAJOR EQUAL 19)
   message(FATAL_ERROR "armv5 requires LLVM 19")
 endif()
+if(APPLE)
+  include(cmake/LLVM19Darwin.cmake)
+endif()
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -42,7 +45,7 @@ target_compile_options(armv5 PRIVATE -Wall -Wextra -Wpedantic -Werror)
 set_target_properties(armv5 PROPERTIES CXX_EXTENSIONS OFF EXPORT_NAME core)
 # An edit to any preparation input invalidates cached compiler identities,
 # including uncommitted source changes. No Git invocation is needed to build.
-set(ARMV5_PREPARATION_INPUTS CMakeLists.txt
+set(ARMV5_PREPARATION_INPUTS CMakeLists.txt cmake/LLVM19Darwin.cmake
   include/armv5/core.hpp include/armv5/memory.hpp
   src/jit/identity.hpp.in ${armv5_sources})
 set(ARMV5_INPUT_HASHES "")

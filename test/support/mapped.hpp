@@ -125,8 +125,7 @@ public:
   enum class Preparation : std::uint8_t { deferred, immediate };
   static constexpr auto default_mode = armv5::CompileOptions::MemoryMode::exact;
   AddressSpace space_;
-  std::pmr::monotonic_buffer_resource allocation_{
-      space_.data().data(), space_.data().size(), std::pmr::null_memory_resource()};
+  std::pmr::monotonic_buffer_resource allocation_;
   std::vector<fixture::ModeProgram> programs_;
   std::vector<std::uint32_t> vectors_, entries_;
   std::vector<armv5::CodeSpan> spans_;
@@ -200,9 +199,14 @@ private:
                 std::size_t ram_size,
                 Preparation preparation,
                 armv5::CompileOptions::MemoryMode mode)
-      : programs_(std::move(programs)), vectors_(std::move(vectors)), fixed_(fixed) {
+      : allocation_(space_.data().data(), ram_size, std::pmr::null_memory_resource()),
+        programs_(std::move(programs)),
+        vectors_(std::move(vectors)),
+        fixed_(fixed) {
     options_.memory_mode = mode;
     ram.resize(ram_size);
+    fixture::require(ram.empty() || ram.data() == space_.data().data(),
+                     "benchmark RAM starts at its declared guest address");
     for (const auto &item : programs_) {
       spans_.push_back({.address = item.program.address(),
                         .bytes = item.program.bytes(),
