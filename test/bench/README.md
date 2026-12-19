@@ -94,8 +94,9 @@ for K4 one state transition and for K5 one copied word. K1/K2/K6 include all
 262,144 chronological samples. The native share is an instruction fraction,
 not a sampled fraction of host execution time.
 
-Counter refusal is an explicit error, not a zero measurement. macOS ARM64 hardware
-counter collection remains unqualified. The cycle model is documented in
+Counter refusal on Linux is an error. On macOS ARM64, run the benchmark with the
+`off exact` arguments for warm timing. The hardware-counter columns are empty.
+The cycle model is documented in
 `doc/api.md`; these measurements do not imply consumer throughput or a board clock.
 
 All benchmark modes use the same sparse 4 GiB shared-file reservation. Code

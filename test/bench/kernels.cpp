@@ -114,7 +114,7 @@ public:
             .cycles = double(values.values[1]) * scale};
   }
 #else
-  Counters() { throw std::runtime_error("hardware counters are unqualified on this host"); }
+  Counters() = default;
 
   void begin() {}
 
@@ -157,10 +157,15 @@ void report(std::string_view kernel,
   const auto &value = native[native.size() / 2];
   const auto &cpp = reference[reference.size() / 2];
   constexpr double nanoseconds = 1e9;
-  std::cout << kernel << ',' << guests << ',' << value.instructions / double(guests) << ','
-            << value.cycles / double(guests) << ',' << double(guests) / value.seconds << ','
-            << value.seconds / cpp.seconds << ',' << prepared.seconds << ','
-            << prepared.native_bytes << ',' << double(prepared.native_bytes) / double(words) << ','
+  std::cout << kernel << ',' << guests << ',';
+  if (value.cycles > 0) {
+    std::cout << value.instructions / double(guests) << ',' << value.cycles / double(guests);
+  } else {
+    std::cout << ',';
+  }
+  std::cout << ',' << double(guests) / value.seconds << ',' << value.seconds / cpp.seconds << ','
+            << prepared.seconds << ',' << prepared.native_bytes << ','
+            << double(prepared.native_bytes) / double(words) << ','
             << double(guests) / double(workload.samples) << ','
             << double(workload.cycles) / double(workload.samples) << ','
             << nanoseconds * value.seconds / double(guests) << ',' << 1.0 << ','
