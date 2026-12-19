@@ -18,3 +18,6 @@ dependency from A2 onward. LLVM is licensed under Apache-2.0 WITH LLVM-exception
 see https://llvm.org/LICENSE.txt and the installed distribution notices for
 component details. No LLVM source is vendored. LLVM libraries are linked for
 bitcode preparation, optimization and native code generation.
+The macOS header adapter backports LLVM's aligned-buffer change from
+6a5dd04013a1442ed4c5861216c8c67a81f37ed0. The generated header retains the
+installed LLVM source notice.
