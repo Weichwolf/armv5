@@ -2,12 +2,15 @@
 #include "lower.hpp"
 #include "runtime.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Intrinsics.h>
 #include <optional>
+#include <span>
 
 namespace armv5::detail {
 namespace {
@@ -98,6 +101,7 @@ void Lowering::loop_grant(Block &body) {
   if (image_.options.stable_polling && !thumb_ && !direct_mode_ &&
       image_.options.callbacks.empty()) {
     stable_poll_grant(body);
+    bit_poll_grant(body);
   }
   const auto counter = loop_counter(body);
   if (!counter) { return; }
@@ -228,6 +232,131 @@ void Lowering::stable_poll_grant(Block &body) {
   final.instructions = ir_.CreateAdd(initial.instructions, ir_.CreateMul(turns, c64(steps)));
   final.cycles = ir_.CreateAdd(initial.cycles, ir_.CreateMul(turns, c64(body.cycles)));
   final.r[15] = c32(load_op.pc);
+  jump(body.head, final);
+  ir_.SetInsertPoint(fallback);
+}
+
+namespace {
+struct BitLoop {
+  unsigned port, source, selector, sample, expected;
+  std::uint32_t offset;
+};
+
+constexpr unsigned rd(std::uint32_t word) {
+  return (word >> 12) & 15;
+}
+
+constexpr unsigned rn(std::uint32_t word) {
+  return (word >> 16) & 15;
+}
+
+bool self_move(std::uint32_t word) {
+  constexpr std::uint32_t mask = 0xffff0ff0;
+  constexpr std::uint32_t move = 0xe1a00000;
+  return (word & mask) == move && rd(word) != 15 && rd(word) == (word & 15);
+}
+
+std::optional<BitLoop> bit_loop(std::span<const Instruction> ops) {
+  // A register-selected bit of an unsigned halfword is compared with a
+  // byte in memory. All operands that feed the next turn must be invariant.
+  const auto port = ops[0].word;
+  const auto byte = ops[1].word;
+  const auto shift = ops[2].word;
+  const auto mask = ops[3].word;
+  const auto compare = ops[4].word;
+  constexpr std::uint32_t transfer_mask = 0xfff00000;
+  constexpr std::uint32_t add_byte = 0xe5d00000;
+  constexpr std::uint32_t immediate_mask = 0xfff00fff;
+  constexpr std::uint32_t half = 0xe1d000b0;
+  constexpr std::uint32_t low = 0xe2000001;
+  constexpr std::uint32_t shift_mask = 0xffff00f0;
+  constexpr std::uint32_t asr = 0xe1a00050;
+  constexpr std::uint32_t lsr = 0xe1a00030;
+  constexpr std::uint32_t compare_mask = 0xfff0fff0;
+  constexpr std::uint32_t cmp = 0xe1500000;
+  if ((port & immediate_mask) != half || (byte & transfer_mask) != add_byte ||
+      ((shift & shift_mask) != asr && (shift & shift_mask) != lsr) ||
+      (mask & immediate_mask) != low || (compare & compare_mask) != cmp) {
+    return {};
+  }
+  if ((shift & 15) != rd(port) || rn(mask) != rd(shift) || rn(compare) != rd(mask) ||
+      (compare & 15) != rd(byte)) {
+    return {};
+  }
+  const auto selector = (shift >> 8) & 15;
+  const std::array inputs{rn(port), rn(byte), selector};
+  const std::array outputs{rd(port), rd(byte), rd(shift), rd(mask)};
+  if (std::ranges::contains(inputs, 15U) || std::ranges::contains(outputs, 15U) ||
+      rd(port) == rd(byte) || rd(shift) == rd(byte) || rd(mask) == rd(byte)) {
+    return {};
+  }
+  for (const auto reg : inputs) {
+    if (std::ranges::contains(outputs, reg)) { return {}; }
+  }
+  constexpr std::uint32_t offset_mask = 0xfff;
+  return BitLoop{.port = rn(port),
+                 .source = rn(byte),
+                 .selector = selector,
+                 .sample = rd(port),
+                 .expected = rd(byte),
+                 .offset = byte & offset_mask};
+}
+}
+
+void Lowering::bit_poll_grant(Block &body) {
+  constexpr unsigned steps = 6;
+  const auto count = body.end - body.first;
+  if (count != steps && count != steps + 1) { return; }
+  const auto &head = code_[body.first];
+  const auto &branch = code_[body.end - 1];
+  if ((count > steps && !self_move(head.word)) || branch.operation != Operation::branch ||
+      branch.link || branch.exchange || (branch.word >> condition_shift) != 1 ||
+      branch.target != head.pc) {
+    return;
+  }
+  const auto ops = std::span(code_).subspan(body.end - steps, steps);
+  const auto loop = bit_loop(ops);
+  if (!loop) { return; }
+  const auto initial = body.head.values;
+  auto *turns = ir_.CreateUDiv(ir_.CreateSub(instruction_bound_, initial.instructions), c64(count));
+  auto *cycles = ir_.CreateUDiv(ir_.CreateSub(cycle_bound_, initial.cycles), c64(body.cycles));
+  turns = ir_.CreateIntrinsic(llvm::Intrinsic::umin, {ir_.getInt64Ty()}, {turns, cycles});
+  auto *callback = load(ir_.getPtrTy(), offsetof(Runtime, poll_bit));
+  auto *offer = block("bit.poll.offer");
+  auto *fallback = block("bit.poll.ordinary");
+  auto *within = ir_.CreateAnd(ir_.CreateICmpULT(initial.instructions, instruction_bound_),
+                               ir_.CreateICmpULT(initial.cycles, cycle_bound_));
+  auto *enough = ir_.CreateAnd(within, ir_.CreateICmpUGE(turns, c64(2)));
+  cold_branch(ir_.CreateAnd(enough, ir_.CreateIsNotNull(callback)), offer, fallback);
+  ir_.SetInsertPoint(offer);
+  materialize(initial);
+  auto *byte = ir_.CreateAdd(initial.r[loop->source], c32(loop->offset));
+  auto *first = ir_.CreateAdd(initial.cycles, c64(count - steps));
+  auto *word = ir_.getInt32Ty();
+  auto *wide = ir_.getInt64Ty();
+  auto *type =
+      llvm::FunctionType::get(wide, {ir_.getPtrTy(), word, word, word, wide, wide, wide}, false);
+  auto *read = ir_.CreateCall(type,
+                              callback,
+                              {runtime_,
+                               initial.r[loop->port],
+                               byte,
+                               initial.r[loop->selector],
+                               first,
+                               c64(body.cycles),
+                               turns});
+  auto *taken = ir_.CreateLShr(read, c64(32));
+  auto *folded = block("bit.poll.folded");
+  cold_branch(ir_.CreateICmpNE(taken, c64(0)), folded, fallback);
+  ir_.SetInsertPoint(folded);
+  auto final = initial;
+  final.r[loop->sample] = ir_.CreateZExt(ir_.CreateTrunc(read, ir_.getInt16Ty()), word);
+  final.r[loop->expected] =
+      ir_.CreateZExt(ir_.CreateTrunc(ir_.CreateLShr(read, c64(16)), ir_.getInt8Ty()), word);
+  for (const auto &op : ops.subspan(2, 3)) { alu(op, final); }
+  final.instructions = ir_.CreateAdd(initial.instructions, ir_.CreateMul(taken, c64(count)));
+  final.cycles = ir_.CreateAdd(initial.cycles, ir_.CreateMul(taken, c64(body.cycles)));
+  final.r[15] = c32(head.pc);
   jump(body.head, final);
   ir_.SetInsertPoint(fallback);
 }

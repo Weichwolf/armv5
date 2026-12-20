@@ -180,6 +180,7 @@ struct Core::Impl {
     runtime.invalidate = &invalidate;
     runtime.invalidate_code = &invalidate_code;
     runtime.cache_operation = &cache_operation;
+    if (io.poll_bit != nullptr) { runtime.poll_bit = &poll_bit; }
     if (io.read_stable_word != nullptr) { runtime.poll_word = &poll_read<sizeof(std::uint32_t)>; }
     if (io.read_stable_halfword != nullptr) {
       runtime.poll_halfword = &poll_read<sizeof(std::uint16_t)>;
@@ -699,6 +700,66 @@ struct Core::Impl {
   }
 
   template <unsigned int width>
+  static std::optional<std::uint32_t>
+  poll_address(detail::Runtime *runtime, std::uint32_t address, bool device) noexcept {
+    auto &owner = *static_cast<Impl *>(runtime->owner);
+    if ((runtime->system.mapping.control & 1U) != 0) {
+      const auto mva = detail::Mmu::modified(runtime->system.mapping, address);
+      const auto *entry = owner.mmu.find(mva);
+      if (entry == nullptr) { return {}; }
+      const auto cached =
+          detail::Mmu::permissions(runtime->system,
+                                   *entry,
+                                   mva,
+                                   {.privileged = (runtime->cpsr & mode_bits) != detail::user_mode,
+                                    .writing = false,
+                                    .commit = false});
+      if (cached.status != detail::Mmu::Status::ready || (device && cached.attributes != 0) ||
+          cached.available < width) {
+        return {};
+      }
+      if (owner.mapped_data_cache(Memory::Space::bus, cached.attributes) != nullptr) { return {}; }
+      address = cached.physical;
+    }
+    const auto storage = owner.storage_address(address, false);
+    if (storage.space != Memory::Space::bus ||
+        (owner.region(storage.relative, width, storage.space) == nullptr) != device) {
+      return {};
+    }
+    return address;
+  }
+
+  static std::uint64_t poll_bit(detail::Runtime *runtime,
+                                std::uint32_t input,
+                                detail::Runtime::ReferenceAddress byte,
+                                std::uint32_t bit,
+                                std::uint64_t first,
+                                std::uint64_t period,
+                                std::uint64_t limit) noexcept {
+    const detail::Escape::Suspend suspension;
+    auto &owner = *static_cast<Impl *>(runtime->owner);
+    constexpr unsigned bit_count = 16;
+    constexpr unsigned sample_bits = 16;
+    constexpr unsigned turn_shift = 32;
+    if ((input & 1U) != 0 || bit >= bit_count || owner.io.read == nullptr) { return 0; }
+    const auto port = poll_address<2>(runtime, input, true);
+    const auto ram = poll_address<1>(runtime, static_cast<std::uint32_t>(byte), false);
+    if (!port || !ram) { return 0; }
+    const auto *region = owner.region(*ram, 1);
+    if (region == nullptr || !region->readable) { return 0; }
+    const auto expected = std::to_integer<std::uint8_t>(region->bytes[*ram - region->address]);
+    const BitPoll request{
+        .reads = {.address = *port, .first_cycle = first, .turn_cycles = period, .turns = limit},
+        .bit = bit,
+        .expected = expected};
+    const auto [turns, last] = owner.io.poll_bit(owner.io.owner, request);
+    if (turns == 0 || turns > limit || ((static_cast<unsigned>(last) >> bit) & 1U) == expected) {
+      return 0;
+    }
+    return (std::uint64_t{turns} << turn_shift) | (std::uint64_t{expected} << sample_bits) | last;
+  }
+
+  template <unsigned int width>
   static std::uint64_t poll_read(detail::Runtime *runtime,
                                  std::uint32_t address,
                                  std::uint64_t turn_cycles,
@@ -708,28 +769,9 @@ struct Core::Impl {
     auto &owner = *static_cast<Impl *>(runtime->owner);
     if ((address & alignment_mask) != 0 || owner.io.read == nullptr) { return access_failure; }
 
-    if ((runtime->system.mapping.control & 1U) != 0) {
-      const auto mva = detail::Mmu::modified(runtime->system.mapping, address);
-      const auto *entry = owner.mmu.find(mva);
-      if (entry == nullptr) { return access_failure; }
-      const auto cached =
-          detail::Mmu::permissions(runtime->system,
-                                   *entry,
-                                   mva,
-                                   {.privileged = (runtime->cpsr & mode_bits) != detail::user_mode,
-                                    .writing = false,
-                                    .commit = false});
-      if (cached.status != detail::Mmu::Status::ready || cached.attributes != 0 ||
-          cached.available < width) {
-        return access_failure;
-      }
-      address = cached.physical;
-    }
-    const auto storage = owner.storage_address(address, false);
-    if (storage.space != Memory::Space::bus ||
-        owner.region(storage.relative, width, storage.space) != nullptr) {
-      return access_failure;
-    }
+    const auto physical = poll_address<width>(runtime, address, true);
+    if (!physical) { return access_failure; }
+    address = *physical;
     std::uint32_t value{};
     const StableRead request{.address = address,
                              .first_cycle = runtime->cycles,

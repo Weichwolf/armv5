@@ -110,6 +110,15 @@ struct Runtime {
                                      std::uint64_t) noexcept;
   PollRead poll_word = nullptr;
   PollRead poll_halfword = nullptr;
+  enum class ReferenceAddress : std::uint32_t {};
+  using BitReader = std::uint64_t (*)(Runtime *,
+                                      std::uint32_t,
+                                      ReferenceAddress,
+                                      std::uint32_t,
+                                      std::uint64_t,
+                                      std::uint64_t,
+                                      std::uint64_t) noexcept;
+  BitReader poll_bit = nullptr;
 };
 
 static_assert(std::is_standard_layout_v<Runtime>);

@@ -6,6 +6,7 @@
 #include "support/modes.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace {
@@ -261,9 +262,87 @@ void verify_mapped_poll() {
                        device.folded == turns - 1 && device.issues[1] == stop,
                    "Cached translation did not preserve the stable native poll or its ready exit");
 }
+
+struct BitDevice {
+  static constexpr unsigned selector = 5, period = 10, waiting = 3;
+  static constexpr unsigned sample = 0x3200, match = sample | (1U << selector);
+  unsigned reads{}, offers{}, folded{};
+  unsigned grant{};
+
+  static bool
+  read(void *context, std::uint32_t address, unsigned width, std::uint32_t &value) noexcept {
+    auto &device = *static_cast<BitDevice *>(context);
+    if (address != io_base || width != 2) { return false; }
+    ++device.reads;
+    const auto turn = device.reads + device.folded;
+    value = turn <= waiting ? sample + turn : match;
+    return true;
+  }
+
+  static armv5::WaitingPrefix poll(void *context, armv5::BitPoll request) noexcept {
+    auto &device = *static_cast<BitDevice *>(context);
+    ++device.offers;
+    const auto &reads = request.reads;
+    if (device.grant == 0 || reads.address != io_base || reads.first_cycle != 1 ||
+        reads.turn_cycles != period || reads.turns < waiting || request.bit != selector ||
+        request.expected != 1) {
+      return {};
+    }
+    device.folded = device.grant;
+    return {.turns = device.grant, .last = static_cast<std::uint16_t>(sample + device.grant)};
+  }
+};
+
+void verify_bit_poll(unsigned grant) {
+  fixture::Program program;
+  constexpr std::uint32_t halfword = 0xe1d810b0; // LDRH r1,[r8]
+  constexpr unsigned lsr_by_r7 = 0x731;
+  program.word(fixture::data(13, false, 9, 0, false, 9));
+  program.word(halfword);
+  program.word(fixture::transfer(true, true, 2, 10, 3));
+  program.word(fixture::data(13, false, 3, 0, false, lsr_by_r7));
+  program.word(fixture::data(0, false, 4, 3, true, 1));
+  program.word(fixture::data(10, true, 0, 4, false, 2));
+  program.word(fixture::branch(program.pc(), fixture::BranchTarget{.address = entry}, 1));
+  const auto exit_pc = program.pc();
+  program.word(fixture::data(13, false, 5, 0, true, 9));
+  BitDevice device{.grant = grant};
+  fixture::Machine machine(
+      program, 4096, {.owner = &device, .read = BitDevice::read, .poll_bit = BitDevice::poll});
+  machine.ram[3] = std::byte{1};
+  auto registers = machine.core->registers();
+  registers.r[8] = io_base;
+  registers.r[7] = BitDevice::selector;
+  registers.r[10] = 0x4000;
+  machine.registers(registers);
+  machine.prepare({.callbacks = {}, .stable_polling = true});
+  constexpr auto stop = BitDevice::period * BitDevice::waiting;
+  const auto waited = machine.core->run_until(stop);
+  const auto state = machine.core->registers();
+  constexpr auto last = BitDevice::sample + BitDevice::waiting;
+  constexpr unsigned flags = 0xf0000000U;
+  fixture::require(waited.progress == armv5::Progress{.instructions = 7ULL * BitDevice::waiting,
+                                                      .base_cycles = stop} &&
+                       state.r[1] == last && state.r[2] == 1 &&
+                       state.r[3] == (last >> BitDevice::selector) && state.r[4] == 0 &&
+                       state.r.back() == entry && (state.cpsr & flags) == sign_bit &&
+                       device.offers != 0 && device.folded == grant,
+                   "Bit polling failed to preserve the last sample, CMP flags or loop bounds");
+  const auto ready = machine.core->run_until(stop + BitDevice::period - 2);
+  const auto end = machine.core->registers();
+  constexpr unsigned equal = 0x60000000U;
+  fixture::require(
+      ready.progress == armv5::Progress{.instructions = 7, .base_cycles = BitDevice::period - 2} &&
+          end.r[1] == BitDevice::match && end.r[4] == 1 && end.r.back() == exit_pc &&
+          (end.cpsr & flags) == equal && device.reads + device.folded == BitDevice::waiting + 1,
+      "The matching halfword must exit at the first successful comparison");
+}
 } // namespace
 
 void stable_polling() {
+  verify_bit_poll(BitDevice::waiting);
+  verify_bit_poll(2);
+  verify_bit_poll(0);
   verify(false, false);
   verify(true, true);
   verify(false, true);
