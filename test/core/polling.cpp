@@ -293,7 +293,7 @@ struct BitDevice {
   }
 };
 
-void verify_bit_poll(unsigned grant) {
+void verify_bit_poll(unsigned grant, bool split = false) {
   fixture::Program program;
   constexpr std::uint32_t halfword = 0xe1d810b0; // LDRH r1,[r8]
   constexpr unsigned lsr_by_r7 = 0x731;
@@ -306,6 +306,10 @@ void verify_bit_poll(unsigned grant) {
   program.word(fixture::branch(program.pc(), fixture::BranchTarget{.address = entry}, 1));
   const auto exit_pc = program.pc();
   program.word(fixture::data(13, false, 5, 0, true, 9));
+  if (split) {
+    // A second entry targets the load directly, splitting the loop header.
+    program.word(fixture::branch(program.pc(), fixture::BranchTarget{.address = entry + 4}, 1));
+  }
   BitDevice device{.grant = grant};
   fixture::Machine machine(
       program, 4096, {.owner = &device, .read = BitDevice::read, .poll_bit = BitDevice::poll});
@@ -341,6 +345,7 @@ void verify_bit_poll(unsigned grant) {
 
 void stable_polling() {
   verify_bit_poll(BitDevice::waiting);
+  verify_bit_poll(BitDevice::waiting, true);
   verify_bit_poll(2);
   verify_bit_poll(0);
   verify(false, false);
