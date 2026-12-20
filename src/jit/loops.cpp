@@ -305,21 +305,33 @@ std::optional<BitLoop> bit_loop(std::span<const Instruction> ops) {
 
 void Lowering::bit_poll_grant(Block &body) {
   constexpr unsigned steps = 6;
-  const auto count = body.end - body.first;
-  if (count != steps && count != steps + 1) { return; }
   const auto &head = code_[body.first];
-  const auto &branch = code_[body.end - 1];
+  auto end = body.end;
+  auto period = body.cycles;
+  // A separate entry at the first load can split a leading identity move
+  // from the rest of the loop. Fold only from the actual back edge target.
+  if (end == body.first + 1 && self_move(head.word)) {
+    const auto next = heads_.find(head.next());
+    if (next == heads_.end()) { return; }
+    const auto &tail = blocks_[next->second];
+    if (tail.first != end || tail.end - tail.first != steps) { return; }
+    end = tail.end;
+    period += tail.cycles;
+  }
+  const auto count = end - body.first;
+  if (count != steps && count != steps + 1) { return; }
+  const auto &branch = code_[end - 1];
   if ((count > steps && !self_move(head.word)) || branch.operation != Operation::branch ||
       branch.link || branch.exchange || (branch.word >> condition_shift) != 1 ||
       branch.target != head.pc) {
     return;
   }
-  const auto ops = std::span(code_).subspan(body.end - steps, steps);
+  const auto ops = std::span(code_).subspan(end - steps, steps);
   const auto loop = bit_loop(ops);
   if (!loop) { return; }
   const auto initial = body.head.values;
   auto *turns = ir_.CreateUDiv(ir_.CreateSub(instruction_bound_, initial.instructions), c64(count));
-  auto *cycles = ir_.CreateUDiv(ir_.CreateSub(cycle_bound_, initial.cycles), c64(body.cycles));
+  auto *cycles = ir_.CreateUDiv(ir_.CreateSub(cycle_bound_, initial.cycles), c64(period));
   turns = ir_.CreateIntrinsic(llvm::Intrinsic::umin, {ir_.getInt64Ty()}, {turns, cycles});
   auto *callback = load(ir_.getPtrTy(), offsetof(Runtime, poll_bit));
   auto *offer = block("bit.poll.offer");
@@ -343,7 +355,7 @@ void Lowering::bit_poll_grant(Block &body) {
                                byte,
                                initial.r[loop->selector],
                                first,
-                               c64(body.cycles),
+                               c64(period),
                                turns});
   auto *taken = ir_.CreateLShr(read, c64(32));
   auto *folded = block("bit.poll.folded");
@@ -355,7 +367,7 @@ void Lowering::bit_poll_grant(Block &body) {
       ir_.CreateZExt(ir_.CreateTrunc(ir_.CreateLShr(read, c64(16)), ir_.getInt8Ty()), word);
   for (const auto &op : ops.subspan(2, 3)) { alu(op, final); }
   final.instructions = ir_.CreateAdd(initial.instructions, ir_.CreateMul(taken, c64(count)));
-  final.cycles = ir_.CreateAdd(initial.cycles, ir_.CreateMul(taken, c64(body.cycles)));
+  final.cycles = ir_.CreateAdd(initial.cycles, ir_.CreateMul(taken, c64(period)));
   final.r[15] = c32(head.pc);
   jump(body.head, final);
   ir_.SetInsertPoint(fallback);
