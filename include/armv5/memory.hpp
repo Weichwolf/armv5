@@ -35,6 +35,17 @@ struct StableRead {
 
 using StableWordRead = StableRead;
 
+struct BitPoll {
+  StableRead reads;
+  std::uint32_t bit;
+  std::uint8_t expected;
+};
+
+struct WaitingPrefix {
+  std::uint32_t turns{};
+  std::uint16_t last{};
+};
+
 // Synchronous owner-thread callbacks. Ordinary access refusal is a fault.
 // Callbacks must not throw or reenter execution. Values use guest integer
 // significance, independent of host endian. Access widths are bytes (1, 2 or
@@ -58,6 +69,10 @@ struct Io {
   // at every requested cycle. False declines and leaves ordinary reads intact.
   bool (*read_stable_word)(void *, StableWordRead, std::uint32_t &value) noexcept = nullptr;
   bool (*read_stable_halfword)(void *, StableRead, std::uint32_t &value) noexcept = nullptr;
+  // Certify a prefix of successful side-effect-free halfword reads whose
+  // selected bit differs from the invariant RAM byte. Return the final
+  // sample and number of taken turns. Zero leaves ordinary execution intact.
+  WaitingPrefix (*poll_bit)(void *, BitPoll) noexcept = nullptr;
 };
 
 } // namespace armv5

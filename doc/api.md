@@ -414,6 +414,18 @@ read and fault behavior. Mapped polling requires an already resident permitted
 uncacheable, unbuffered translation and verified instruction fetch. Both the
 instruction bound and the cycle bound apply to the entire folded prefix.
 
+With the same option, `Io::poll_bit` handles a halfword input compared
+one bit at a time with an invariant RAM byte. The offer contains the first
+read cycle, turn period, full-turn limit, bit index and expected byte.
+The owner can certify a shorter prefix in which every comparison differs.
+It returns the number of taken branches and the last halfword, including
+bits outside the comparison. Zero declines the offer. Keep the RAM byte,
+mappings and interrupt lines stable across the grant. The caller may
+advance independent producers to the last certified observation. The next
+read observes any change through the ordinary instruction path. The core
+requires readable RAM, ordinary device access, resident permitted mappings
+and a verified fetch path when translation is active.
+
 Preparation/install failures throw `std::runtime_error` with guest context.
 Invalid owner initialization throws `std::invalid_argument`; reentry throws
 `std::logic_error`. Execution failures return `Fault` and latch until reset or
