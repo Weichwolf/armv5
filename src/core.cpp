@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <ios>
 #include <limits>
 #include <memory>
@@ -1133,7 +1134,8 @@ struct Core::Impl {
                       storage.available,
                       available});
         const auto actual = mapping->bytes.subspan(storage.relative - mapping->address, count);
-        if (!std::ranges::equal(actual, std::span(span.bytes).subspan(offset, count))) {
+        const auto expected = std::span(span.bytes).subspan(offset, count);
+        if (std::memcmp(actual.data(), expected.data(), actual.size()) != 0) {
           detail::refuse(identity, address, "installed code bytes differ from declared variant");
         }
         code_bindings.push_back(
