@@ -161,6 +161,8 @@ void Lowering::loop_grant(Block &body) {
 void Lowering::stable_poll_grant(Block &body) {
   constexpr std::uint32_t load_mask = 0xff700000;
   constexpr std::uint32_t load_word = 0xe5100000;
+  constexpr std::uint32_t halfword_mask = 0xff7000f0;
+  constexpr std::uint32_t load_halfword = 0xe15000b0;
   constexpr std::uint32_t test_mask = 0xfff0f000;
   constexpr std::uint32_t tst_immediate = 0xe3100000;
   constexpr unsigned int registers_mask = 15;
@@ -176,8 +178,12 @@ void Lowering::stable_poll_grant(Block &body) {
   const auto predicate = branch.word >> condition_shift;
   const auto base = (load_op.word >> address_bits) & registers_mask;
   const auto destination = (load_op.word >> destination_bits) & registers_mask;
-  if (load_op.operation != Operation::single || (load_op.word & load_mask) != load_word ||
-      test_op.operation != Operation::alu || (test_op.word & test_mask) != tst_immediate ||
+  const bool word =
+      load_op.operation == Operation::single && (load_op.word & load_mask) == load_word;
+  const bool halfword =
+      load_op.operation == Operation::extra && (load_op.word & halfword_mask) == load_halfword;
+  if ((!word && !halfword) || test_op.operation != Operation::alu ||
+      (test_op.word & test_mask) != tst_immediate ||
       ((test_op.word >> address_bits) & registers_mask) != destination || base == destination ||
       base == registers_mask || destination == registers_mask ||
       branch.operation != Operation::branch || branch.link || branch.exchange ||
@@ -193,13 +199,16 @@ void Lowering::stable_poll_grant(Block &body) {
       ir_.CreateAnd(ir_.CreateICmpUGE(turns, c64(2)),
                     ir_.CreateAnd(ir_.CreateICmpULT(initial.instructions, instruction_bound_),
                                   ir_.CreateICmpULT(initial.cycles, cycle_bound_)));
-  auto *callback = load(ir_.getPtrTy(), offsetof(Runtime, poll_word));
+  const auto callback_offset =
+      halfword ? offsetof(Runtime, poll_halfword) : offsetof(Runtime, poll_word);
+  auto *callback = load(ir_.getPtrTy(), callback_offset);
   auto *offer = block("poll.offer");
   auto *fallback = block("poll.ordinary");
   cold_branch(ir_.CreateAnd(enough, ir_.CreateIsNotNull(callback)), offer, fallback);
   ir_.SetInsertPoint(offer);
   materialize(initial);
-  const auto offset = load_op.word & offset_mask;
+  const auto offset = halfword ? ((load_op.word >> 4) & high_offset_mask) | (load_op.word & 0x0fU)
+                               : load_op.word & offset_mask;
   auto *address = (load_op.word & up) != 0 ? ir_.CreateAdd(initial.r[base], c32(offset))
                                            : ir_.CreateSub(initial.r[base], c32(offset));
   auto *type = llvm::FunctionType::get(

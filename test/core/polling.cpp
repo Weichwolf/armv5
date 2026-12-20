@@ -24,6 +24,11 @@ constexpr std::uint64_t turns = 17;
 constexpr auto wait_cycles = turn_cycles * turns;
 constexpr auto wait_instructions = turn_instructions * turns;
 
+enum class PollWidth : std::uint8_t {
+  word = sizeof(std::uint32_t),
+  halfword = sizeof(std::uint16_t)
+};
+
 struct Device {
   const armv5::Core *core{};
   std::array<std::uint64_t, turns + 1> issues{};
@@ -32,8 +37,10 @@ struct Device {
   bool offer{};
   std::uint32_t poll_pc = entry;
   std::uint32_t physical_base = io_base;
+  std::uint32_t offset = io_offset;
   std::uint64_t prologue{};
   bool wait_until_clear{};
+  PollWidth width{PollWidth::word};
 
   [[nodiscard]] std::uint32_t value_at(std::uint64_t cycle) const {
     const bool waiting = cycle < prologue + wait_cycles;
@@ -44,8 +51,8 @@ struct Device {
   static bool
   read(void *owner, std::uint32_t address, unsigned int width, std::uint32_t &value) noexcept {
     auto &device = *static_cast<Device *>(owner);
-    if (address != device.physical_base + io_offset || width != sizeof(value) ||
-        device.reads == device.issues.size()) {
+    if (address != device.physical_base + device.offset ||
+        width != static_cast<unsigned int>(device.width) || device.reads == device.issues.size()) {
       return false;
     }
     const auto state = device.core->state();
@@ -59,7 +66,7 @@ struct Device {
   read_stable(void *owner, armv5::StableWordRead request, std::uint32_t &value) noexcept {
     auto &device = *static_cast<Device *>(owner);
     const auto boundary = device.prologue + wait_cycles;
-    if (!device.offer || request.address != device.physical_base + io_offset ||
+    if (!device.offer || request.address != device.physical_base + device.offset ||
         request.turn_cycles != turn_cycles || request.first_cycle >= boundary ||
         request.turns > (boundary - request.first_cycle) / turn_cycles) {
       return false;
@@ -70,7 +77,7 @@ struct Device {
   }
 };
 
-void verify(bool split, bool offer, bool prefix = false) {
+void verify(bool split, bool offer, bool prefix = false, PollWidth width = PollWidth::word) {
   fixture::Program program(entry);
   constexpr unsigned int prologue_register = 8;
   constexpr unsigned int prologue_result = 13;
@@ -79,16 +86,35 @@ void verify(bool split, bool offer, bool prefix = false) {
   }
   const auto poll_pc = program.pc();
   constexpr unsigned int tst = 8;
-  program.word(fixture::transfer(true, false, status_register, base_register, io_offset));
+  constexpr std::uint32_t ldrh_immediate = 0xe1d000b0U;
+  constexpr std::uint32_t halfword_offset = 0x7c;
+  constexpr unsigned int base_shift = 16;
+  constexpr unsigned int destination_shift = 12;
+  constexpr unsigned int nibble = 4;
+  constexpr std::uint32_t low_mask = 0xf;
+  constexpr std::uint32_t high_mask = 0xf0;
+  const auto halfword = ldrh_immediate | (base_register << base_shift) |
+                        (status_register << destination_shift) |
+                        ((halfword_offset & high_mask) << nibble) | (halfword_offset & low_mask);
+  program.word(width == PollWidth::word
+                   ? fixture::transfer(true, false, status_register, base_register, io_offset)
+                   : halfword);
   program.word(fixture::data(tst, true, 0, status_register, true, ready_bit));
   program.word(fixture::branch(program.pc(), fixture::BranchTarget{.address = poll_pc}, 0));
   const auto leave = program.pc();
   program.word(fixture::data(13, false, 1, 0, true, 9));
-  Device device{.offer = offer, .poll_pc = poll_pc, .prologue = prefix ? 1U : 0U};
+  Device device{.offer = offer,
+                .poll_pc = poll_pc,
+                .offset = width == PollWidth::word ? io_offset : halfword_offset,
+                .prologue = prefix ? 1U : 0U,
+                .width = width};
   fixture::Machine machine(
       program,
       4096,
-      {.owner = &device, .read = Device::read, .read_stable_word = Device::read_stable});
+      {.owner = &device,
+       .read = Device::read,
+       .read_stable_word = width == PollWidth::word ? Device::read_stable : nullptr,
+       .read_stable_halfword = width == PollWidth::halfword ? Device::read_stable : nullptr});
   device.core = machine.core.get();
   auto registers = machine.core->registers();
   constexpr std::uint32_t initial_flags = 0x30000000U;
@@ -243,5 +269,8 @@ void stable_polling() {
   verify(false, true);
   verify(false, true, true);
   verify_rotated_test();
+  verify(false, false, false, PollWidth::halfword);
+  verify(false, true, false, PollWidth::halfword);
+  verify(true, true, false, PollWidth::halfword);
   verify_mapped_poll();
 }

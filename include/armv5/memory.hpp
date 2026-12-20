@@ -27,11 +27,13 @@ struct Memory {
   std::uint64_t generation = 0;
 };
 
-struct StableWordRead {
+struct StableRead {
   // Physical bus address and the issue cycles of consecutive aligned reads.
   std::uint32_t address;
   std::uint64_t first_cycle, turn_cycles, turns;
 };
+
+using StableWordRead = StableRead;
 
 // Synchronous owner-thread callbacks. Ordinary access refusal is a fault.
 // Callbacks must not throw or reenter execution. Values use guest integer
@@ -55,6 +57,7 @@ struct Io {
   // True certifies successful, side-effect-free reads with the same value
   // at every requested cycle. False declines and leaves ordinary reads intact.
   bool (*read_stable_word)(void *, StableWordRead, std::uint32_t &value) noexcept = nullptr;
+  bool (*read_stable_halfword)(void *, StableRead, std::uint32_t &value) noexcept = nullptr;
 };
 
 } // namespace armv5
