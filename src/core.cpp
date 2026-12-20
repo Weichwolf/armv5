@@ -27,7 +27,6 @@
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
-#include <sys/types.h>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -146,8 +145,8 @@ struct Core::Impl {
   bool view_ready = false, view_privileged = true;
 
   struct Backing {
-    dev_t device;
-    ino_t inode;
+    decltype(stat::st_dev) device;
+    decltype(stat::st_ino) inode;
     int descriptor;
   };
 
@@ -180,7 +179,10 @@ struct Core::Impl {
     runtime.invalidate = &invalidate;
     runtime.invalidate_code = &invalidate_code;
     runtime.cache_operation = &cache_operation;
-    if (io.read_stable_word != nullptr) { runtime.poll_word = &poll_word; }
+    if (io.read_stable_word != nullptr) { runtime.poll_word = &poll_read<sizeof(std::uint32_t)>; }
+    if (io.read_stable_halfword != nullptr) {
+      runtime.poll_halfword = &poll_read<sizeof(std::uint16_t)>;
+    }
     rebind(memory);
   }
 
@@ -695,12 +697,12 @@ struct Core::Impl {
                               .replacement = replacement});
   }
 
-  static std::uint64_t poll_word(detail::Runtime *runtime,
+  template <unsigned int width>
+  static std::uint64_t poll_read(detail::Runtime *runtime,
                                  std::uint32_t address,
                                  std::uint64_t turn_cycles,
                                  std::uint64_t turns) noexcept {
     const detail::Escape::Suspend suspension;
-    constexpr unsigned int width = sizeof(std::uint32_t);
     constexpr std::uint32_t alignment_mask = width - 1;
     auto &owner = *static_cast<Impl *>(runtime->owner);
     if ((address & alignment_mask) != 0 || owner.io.read == nullptr) { return access_failure; }
@@ -728,11 +730,16 @@ struct Core::Impl {
       return access_failure;
     }
     std::uint32_t value{};
-    const StableWordRead request{.address = address,
-                                 .first_cycle = runtime->cycles,
-                                 .turn_cycles = turn_cycles,
-                                 .turns = turns};
-    return owner.io.read_stable_word(owner.io.owner, request, value) ? value : access_failure;
+    const StableRead request{.address = address,
+                             .first_cycle = runtime->cycles,
+                             .turn_cycles = turn_cycles,
+                             .turns = turns};
+    if constexpr (width == sizeof(std::uint16_t)) {
+      if (!owner.io.read_stable_halfword(owner.io.owner, request, value)) { return access_failure; }
+      return static_cast<std::uint16_t>(value);
+    } else {
+      return owner.io.read_stable_word(owner.io.owner, request, value) ? value : access_failure;
+    }
   }
 
   struct TableReader {

@@ -104,11 +104,12 @@ struct Runtime {
   using CacheOperation = std::uint64_t (*)(
       Runtime *, std::uint32_t, unsigned, PageCallback, WriteCallback, Callbacks) noexcept;
   CacheOperation cache_operation = nullptr;
-  using PollWord = std::uint64_t (*)(Runtime *,
+  using PollRead = std::uint64_t (*)(Runtime *,
                                      std::uint32_t,
                                      std::uint64_t,
                                      std::uint64_t) noexcept;
-  PollWord poll_word = nullptr;
+  PollRead poll_word = nullptr;
+  PollRead poll_halfword = nullptr;
 };
 
 static_assert(std::is_standard_layout_v<Runtime>);
