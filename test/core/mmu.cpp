@@ -11,6 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -111,6 +113,32 @@ void tlb_lifecycle(Commands commands, bool locked, bool big) {
   fixture::require(
       machine.core->state() == after_all,
       "pending invalidation snapshot restores hidden TLB state without later fill residue");
+}
+
+void resident_code_validation(bool rebind) {
+  fixture::Program code;
+  code.word(move_zero_three_word);
+  fixture::MmuMachine machine({{.program = code, .modes = {fixture::supervisor_mode}}});
+  machine.prepare();
+  (void)machine.core->run_until(1);
+  const auto before = machine.core->state();
+  (void)machine.core->install(machine.prepared(), 0);
+  (void)machine.core->install(machine.prepared(), 0);
+  fixture::require(machine.core->state() == before, "resident reinstall preserves guest state");
+  auto replacement = machine.code.front();
+  if (rebind) {
+    machine.regions.front().bytes = replacement;
+    machine.core->set_memory({.regions = machine.regions, .generation = 1});
+  }
+  machine.regions.front().bytes.front() ^= std::byte{1};
+  try {
+    (void)machine.core->install(machine.prepared(), 0);
+  } catch (const std::runtime_error &error) {
+    fixture::require(std::string_view(error.what()).contains("installed code bytes differ"),
+                     "resident validation must report the changed code");
+    return;
+  }
+  fixture::require(false, "resident translation must still validate live instruction bytes");
 }
 
 void install_does_not_fill() {
@@ -908,6 +936,8 @@ void mmu_lifecycle() {
   fetch_yield(YieldForm::wait, false);
   data_walk_callback(true);
   data_walk_callback(false);
+  resident_code_validation(false);
+  resident_code_validation(true);
   install_does_not_fill();
   unified_and_wrap();
   constexpr std::array commands{Commands{.all = 0xee080f15, .single = 0xee080f35},
