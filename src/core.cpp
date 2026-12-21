@@ -162,9 +162,21 @@ struct Core::Impl {
 
   struct CodeBinding {
     std::uint32_t address, physical, size;
+    const std::byte *data;
   };
 
   std::vector<CodeBinding> code_bindings;
+
+  struct Resident {
+    std::uint64_t translation_generation{};
+    std::uint32_t permissions{};
+    std::vector<CodeBinding> bindings;
+    std::vector<HostRange> ranges;
+    std::vector<BackingRange> backing_ranges;
+    std::array<detail::Entry, 64> entries{}, verified{};
+  };
+
+  std::vector<Resident> resident;
 
   Impl(Memory memory, Io callbacks, DataCacheProfile cache) : io(callbacks) {
     if (cache == DataCacheProfile::cache_8k) { data_cache.emplace(detail::DataCache::sets_8k); }
@@ -1143,6 +1155,44 @@ struct Core::Impl {
     owner.clear_translations();
   }
 
+  // A qualified fetch covers every instruction granule with a retained TLB
+  // translation. A page-table walk alone cannot certify later installations.
+  bool reuse_resident(const detail::Variant &variant) {
+    if (resident.empty()) { return false; }
+    const auto &plan = resident.at(variant_index);
+    if (plan.permissions == 0 || plan.translation_generation != mmu.generation) { return false; }
+    for (std::size_t index = 0; index < variant.spans.size(); ++index) {
+      const auto &span = variant.spans[index];
+      const auto *actual = plan.bindings[index].data;
+      if (std::memcmp(actual, span.bytes.data(), span.bytes.size()) != 0) {
+        detail::refuse(identity, span.address, "installed code bytes differ from declared variant");
+      }
+    }
+    code_ranges = plan.ranges;
+    code_bindings = plan.bindings;
+    code_backings = plan.backing_ranges;
+    fetch_ready = plan.permissions;
+    mode_entries = plan.entries;
+    verified_entries = plan.verified;
+    return true;
+  }
+
+  void remember_resident(const detail::Variant &variant) {
+    // Single-piece spans give a one-to-one byte check on every reuse.
+    if ((fetch_ready & 2U) == 0 || code_ranges.size() != variant.spans.size() ||
+        binding->image->options.memory_mode != CompileOptions::MemoryMode::exact) {
+      return;
+    }
+    if (resident.empty()) { resident.resize(binding->image->variants.size()); }
+    resident.at(variant_index) = {.translation_generation = mmu.generation,
+                                  .permissions = fetch_ready,
+                                  .bindings = code_bindings,
+                                  .ranges = code_ranges,
+                                  .backing_ranges = code_backings,
+                                  .entries = mode_entries,
+                                  .verified = verified_entries};
+  }
+
   void validate_code(const detail::Variant &variant) {
     for (const auto &span : variant.spans) {
       std::size_t offset = 0;
@@ -1180,8 +1230,10 @@ struct Core::Impl {
         if (std::memcmp(actual.data(), expected.data(), actual.size()) != 0) {
           detail::refuse(identity, address, "installed code bytes differ from declared variant");
         }
-        code_bindings.push_back(
-            {.address = address, .physical = physical, .size = static_cast<std::uint32_t>(count)});
+        code_bindings.push_back({.address = address,
+                                 .physical = physical,
+                                 .size = static_cast<std::uint32_t>(count),
+                                 .data = actual.data()});
         code_ranges.push_back(
             {.address = reinterpret_cast<std::uintptr_t>(actual.data()), .size = actual.size()});
         offset += count;
@@ -1745,6 +1797,7 @@ Core::compile(const CodeImage &image, const CompileOptions &options, const Nativ
 
 PreparationReport Core::install(const NativeImage &image, std::uint32_t variant) {
   impl_->stopped();
+  if (impl_->binding != image.impl_) { impl_->resident.clear(); }
   impl_->binding.reset();
   impl_->clear_translations();
   impl_->direct.clear();
@@ -1780,14 +1833,22 @@ PreparationReport Core::install(const NativeImage &image, std::uint32_t variant)
                    impl_->runtime.r[15],
                    "CP15 memory-control behavior is not implemented for this configuration yet");
   }
+  impl_->variant_index = static_cast<std::size_t>(found - variants.begin());
+  if (impl_->reuse_resident(*found)) {
+    impl_->validate_layout(*found);
+    impl_->binding = image.impl_;
+    return image.report();
+  }
   impl_->validate_code(*found);
   impl_->collect_code_backings();
   impl_->validate_layout(*found);
   impl_->build_view(*image.impl_->image, *found);
   impl_->binding = image.impl_;
-  impl_->variant_index = static_cast<std::size_t>(found - variants.begin());
   impl_->select_entries();
-  if ((found->mapping.control & 1) != 0) { impl_->qualify_fetches(); }
+  if ((found->mapping.control & 1) != 0) {
+    impl_->qualify_fetches();
+    impl_->remember_resident(*found);
+  }
   return image.report();
 }
 
@@ -1875,6 +1936,7 @@ void Core::restore(const Snapshot &snapshot) {
     impl_->runtime.direct = nullptr;
   }
   impl_->runtime.banks = snapshot.impl_->state.banks;
+  impl_->resident.clear();
   impl_->mmu = snapshot.impl_->mmu;
   impl_->data_cache = std::move(data_cache);
   impl_->clear_translations();
@@ -1959,6 +2021,7 @@ void Core::reset(std::uint32_t vector) {
   const auto instruction_tcm = impl_->runtime.system.mapping.instruction_tcm & tcm_size_bits;
   const auto data_tcm = impl_->runtime.system.mapping.data_tcm & tcm_size_bits;
   impl_->runtime.system = {};
+  impl_->resident.clear();
   impl_->mmu = {};
   impl_->clear_translations();
   impl_->runtime.system.mapping.instruction_tcm = instruction_tcm;
