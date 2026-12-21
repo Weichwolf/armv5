@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace {
 constexpr auto entry = 0x1000U;
@@ -211,7 +212,85 @@ void verify_rotated_test() {
                    "Rotated TST exits BNE when the sign bit clears");
 }
 
-void verify_mapped_poll() {
+void verify_ram_poll(bool pair, bool big) {
+  constexpr unsigned compare = 10;
+  constexpr unsigned below = 3;
+  constexpr unsigned equal = 0;
+  constexpr unsigned low = 4;
+  constexpr unsigned high = 5;
+  constexpr unsigned threshold = 8;
+  constexpr unsigned upper = 9;
+  constexpr unsigned limit = 12;
+  constexpr unsigned initial = 7;
+  constexpr std::uint32_t pair_load = 0xe1c740d0; // LDRD r4, r5, [r7]
+  constexpr std::uint32_t flags = 0xf0000000;
+  constexpr std::uint32_t equal_flags = 0x60000000;
+  constexpr std::size_t offset = 0x4000;
+  constexpr unsigned word = 4;
+  const std::uint64_t period = pair ? 7 : 5;
+  const std::uint64_t steps = pair ? 4 : 3;
+  fixture::Program program(entry, big);
+  program.word(pair ? pair_load : fixture::transfer(true, false, low, base_register, 0));
+  if (pair) { program.word(fixture::data(compare, true, 0, high, false, upper)); }
+  program.word(fixture::data(compare, true, 0, low, false, threshold, pair ? equal : 14));
+  program.word(fixture::branch(program.pc(), {.address = entry}, below));
+  const auto exit_pc = program.pc();
+  program.word(fixture::data(13, false, 1, 0, true, 9));
+  fixture::MmuMachine machine({{.program = program, .modes = {fixture::supervisor_mode}}}, {}, big);
+  auto data = std::span(machine.data).subspan(offset, std::size_t{2} * word);
+  fixture::put(data.first(word), initial, big);
+  fixture::put(data.last(word), initial, big);
+  const std::array variants{armv5::CodeVariant{
+      .id = 0, .spans = machine.spans, .entries = machine.entries, .mapping = machine.mapping()}};
+  const auto image = armv5::Core::compile({.identity = "resident-ram-compare",
+                                           .variants = variants,
+                                           .layouts = {},
+                                           .transitions = {},
+                                           .interrupt_vectors = {}},
+                                          {.callbacks = {}, .stable_polling = true});
+  auto &core = *machine.core;
+  auto registers = core.registers();
+  registers.system.mapping = machine.mapping();
+  registers.r.back() = entry;
+  registers.r[base_register] = fixture::MmuMachine::data_virtual;
+  registers.r[threshold] = limit;
+  registers.r[upper] = initial;
+  core.set_registers(registers);
+  static_cast<void>(core.install(image, 0));
+  const auto stop = period * turns;
+  const auto waited = core.run_until(stop);
+  fixture::require(waited.progress ==
+                           armv5::Progress{.instructions = steps * turns, .base_cycles = stop} &&
+                       core.registers().r.back() == entry && core.registers().r[low] == initial &&
+                       (core.registers().cpsr & flags) == sign_bit,
+                   "Resident comparison lost a complete turn or the low comparison flags");
+  if (pair) {
+    fixture::put(data.last(word), initial - 1, big);
+    fixture::put(data.first(word), limit + 1, big);
+    const auto more = core.run_until(2 * stop);
+    fixture::require(more.progress == waited.progress && core.registers().r[high] == initial - 1 &&
+                         core.registers().r[low] == limit + 1 &&
+                         (core.registers().cpsr & flags) == sign_bit,
+                     "A false EQ predicate replaced the upper comparison");
+    fixture::put(data.last(word), initial, big);
+    fixture::put(data.first(word), initial, big);
+  }
+  const auto start = core.state().progress.base_cycles;
+  const auto partial = core.run_until(start + stop + 1);
+  const auto load_cycles = pair ? 2U : 1U;
+  fixture::require(partial.progress == armv5::Progress{.instructions = (steps * turns) + 1,
+                                                       .base_cycles = stop + load_cycles} &&
+                       core.registers().r.back() == entry + word,
+                   "A short grant must retire only the leading load after full turns");
+  fixture::put(data.first(word), limit, big);
+  const auto finish = core.run_until(start + stop + (2 * period) - 2);
+  fixture::require(finish.progress.instructions == (2 * steps) - 1 &&
+                       core.registers().r.back() == exit_pc && core.registers().r[low] == limit &&
+                       (core.registers().cpsr & flags) == equal_flags,
+                   "A resumed comparison must retain its prior load and sample the next turn");
+}
+
+void verify_mapped_poll(bool compare_ram) {
   constexpr std::uint32_t device_virtual = 0x04000000;
   constexpr std::uint32_t device_physical = 0x00500000;
   constexpr std::uint32_t ordinary_section = 0x00500c12;
@@ -219,8 +298,12 @@ void verify_mapped_poll() {
   constexpr unsigned int tst = 8;
   fixture::Program program(entry);
   program.word(fixture::transfer(true, false, status_register, base_register, io_offset));
-  program.word(fixture::data(tst, true, 0, status_register, true, ready_bit));
-  program.word(fixture::branch(program.pc(), fixture::BranchTarget{.address = entry}, 0));
+  constexpr unsigned target = 2;
+  constexpr unsigned compare = 10;
+  program.word(compare_ram ? fixture::data(compare, true, 0, status_register, false, target)
+                           : fixture::data(tst, true, 0, status_register, true, ready_bit));
+  program.word(
+      fixture::branch(program.pc(), fixture::BranchTarget{.address = entry}, compare_ram ? 1 : 0));
   const auto leave = program.pc();
   program.word(fixture::data(13, false, 1, 0, true, 9));
   Device device{.offer = true, .physical_base = device_physical};
@@ -244,6 +327,7 @@ void verify_mapped_poll() {
   registers.system.mapping = machine.mapping();
   registers.r.back() = entry;
   registers.r[base_register] = device_virtual;
+  registers.r[target] = waiting_value | ready_bit;
   machine.core->set_registers(registers);
   static_cast<void>(machine.core->install(image, 0));
   const auto first = machine.core->run_until(turn_cycles);
@@ -254,6 +338,14 @@ void verify_mapped_poll() {
   const auto stop = wait_cycles;
   const auto steady = machine.core->run_until(stop);
   const auto finish = machine.core->run_until(stop + 3);
+  if (compare_ram) {
+    fixture::require(steady.progress.instructions == wait_instructions - turn_instructions &&
+                         finish.progress.base_cycles == 3 &&
+                         machine.core->registers().r.back() == leave && device.folded == 0 &&
+                         device.reads == turns + 1 && device.issues.back() == stop,
+                     "A mapped callback must supply every comparison until the first match");
+    return;
+  }
   fixture::require(steady.progress ==
                            armv5::Progress{.instructions = wait_instructions - turn_instructions,
                                            .base_cycles = stop - turn_cycles} &&
@@ -356,5 +448,10 @@ void stable_polling() {
   verify(false, false, false, PollWidth::halfword);
   verify(false, true, false, PollWidth::halfword);
   verify(true, true, false, PollWidth::halfword);
-  verify_mapped_poll();
+  verify_mapped_poll(false);
+  verify_mapped_poll(true);
+  for (const bool big : {false, true}) {
+    verify_ram_poll(false, big);
+    verify_ram_poll(true, big);
+  }
 }

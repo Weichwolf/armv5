@@ -171,6 +171,7 @@ private:
   llvm::Value *decrement_flags(llvm::Value *status, llvm::Value *result);
   [[nodiscard]] std::optional<unsigned> loop_counter(const Block &body) const;
   void loop_grant(Block &body);
+  void ram_poll_grant(Block &body);
   void stable_poll_grant(Block &body);
   void bit_poll_grant(Block &body);
   void materialize(const Values &input);
