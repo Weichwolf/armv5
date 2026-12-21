@@ -974,6 +974,7 @@ void Lowering::emit_instruction(const Instruction &instruction, Values &values) 
 
 void Lowering::emit_block(Block &body) {
   ir_.SetInsertPoint(body.head.block);
+  admitted_path_ = false;
   loop_grant(body);
   auto values = body.head.values;
   auto *fits = ir_.CreateAnd(

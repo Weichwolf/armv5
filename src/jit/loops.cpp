@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include "image.hpp"
 #include "lower.hpp"
 #include "runtime.hpp"
 
@@ -100,6 +101,7 @@ void Lowering::loop_grant(Block &body) {
   if (translations_ != nullptr && !verified_fetch_) { return; }
   if (image_.options.stable_polling && !thumb_ && !direct_mode_ &&
       image_.options.callbacks.empty()) {
+    if (translations_ != nullptr) { ram_poll_grant(body); }
     stable_poll_grant(body);
     bit_poll_grant(body);
   }
@@ -159,6 +161,84 @@ void Lowering::loop_grant(Block &body) {
   ir_.SetInsertPoint(complete);
   values.cycles = ir_.CreateSub(values.cycles, c64(2)); // Final BNE is not taken.
   edge(values, code_[body.end - 1].next());
+  ir_.SetInsertPoint(fallback);
+}
+
+namespace {
+bool register_compare(const Instruction &op) {
+  constexpr std::uint32_t compare_mask = 0x0ff0fff0;
+  constexpr std::uint32_t compare = 0x01500000;
+  return op.operation == Operation::alu && (op.word & compare_mask) == compare;
+}
+}
+
+// The first CMP sets all four flags. Later conditional compares therefore
+// produce the same result on each taken turn. A naturally aligned load fits
+// in one translation granule, including both words of an LDRD.
+void Lowering::ram_poll_grant(Block &body) {
+  constexpr unsigned short_loop = 3;
+  constexpr unsigned long_loop = 4;
+  constexpr unsigned always = 14;
+  constexpr unsigned pc = 15;
+  constexpr unsigned word_bytes = 4;
+  const auto count = body.end - body.first;
+  if (count != short_loop && count != long_loop) { return; }
+  const auto ops = std::span(code_).subspan(body.first, count);
+  const auto &read = ops.front();
+  const auto &branch = ops.back();
+  if ((read.operation != Operation::extra && read.operation != Operation::single) ||
+      (read.word >> condition_shift) != always || branch.operation != Operation::branch ||
+      branch.link || branch.exchange || branch.target != read.pc ||
+      (ops[1].word >> condition_shift) != always ||
+      !std::ranges::all_of(ops.subspan(1, count - 2), register_compare)) {
+    return;
+  }
+  const auto plan = transfer_plan(read);
+  if (!plan.reading || plan.writeback || plan.register_offset || plan.width != word_bytes ||
+      plan.base == pc || plan.destination + plan.count > pc ||
+      (plan.base >= plan.destination && plan.base < plan.destination + plan.count)) {
+    return;
+  }
+  auto final = body.head.values;
+  auto *delta = transfer_offset(read, final, plan);
+  auto *base = final.r[plan.base];
+  auto *address = plan.up ? ir_.CreateAdd(base, delta) : ir_.CreateSub(base, delta);
+  const auto [hit, bias] = cached_address(address, 0, mode_ != user_mode);
+  const auto mask = (plan.count * word_bytes) - 1;
+  auto *resident = ir_.CreateAnd(hit, ir_.CreateIsNull(ir_.CreateAnd(address, c32(mask))));
+  auto *turns = ir_.CreateUDiv(ir_.CreateSub(instruction_bound_, final.instructions), c64(count));
+  auto *cycles = ir_.CreateUDiv(ir_.CreateSub(cycle_bound_, final.cycles), c64(body.cycles));
+  turns = ir_.CreateIntrinsic(llvm::Intrinsic::umin, {ir_.getInt64Ty()}, {turns, cycles});
+  auto *within = ir_.CreateAnd(ir_.CreateICmpULT(final.instructions, instruction_bound_),
+                               ir_.CreateICmpULT(final.cycles, cycle_bound_));
+  auto *admit = ir_.CreateAnd(within, ir_.CreateICmpUGE(turns, c64(2)));
+  auto *sample = block("ram.poll.sample");
+  auto *fallback = block("ram.poll.ordinary");
+  cold_branch(ir_.CreateAnd(resident, admit), sample, fallback);
+  ir_.SetInsertPoint(sample);
+  for (unsigned index = 0; index < plan.count; ++index) {
+    auto *word = ir_.CreateAdd(address, c32(index * word_bytes));
+    final.r[plan.destination + index] = mapped_access(word, word_bytes, bias, 0, c32(0));
+  }
+  for (const auto &op : ops.subspan(1, count - 2)) {
+    auto *status = final.status;
+    alu(op, final);
+    final.status =
+        ir_.CreateSelect(condition(op.word >> condition_shift, status), final.status, status);
+  }
+  auto *repeat = block("ram.poll.repeat");
+  auto *done = block("ram.poll.exit");
+  ir_.CreateCondBr(condition(branch.word >> condition_shift, final.status), repeat, done);
+  ir_.SetInsertPoint(done);
+  auto leave = final;
+  leave.instructions = ir_.CreateAdd(final.instructions, c64(count));
+  leave.cycles = ir_.CreateAdd(final.cycles, c64(body.cycles - 2));
+  edge(leave, branch.next());
+  ir_.SetInsertPoint(repeat);
+  final.instructions = ir_.CreateAdd(final.instructions, ir_.CreateMul(turns, c64(count)));
+  final.cycles = ir_.CreateAdd(final.cycles, ir_.CreateMul(turns, c64(body.cycles)));
+  final.r[pc] = c32(read.pc);
+  jump(body.head, final);
   ir_.SetInsertPoint(fallback);
 }
 
