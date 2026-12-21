@@ -133,13 +133,13 @@ struct Device {
     bool operator==(const Read &) const = default;
   };
 
-  std::vector<Read> addresses;
+  Read last{};
 
   static bool
   read(void *opaque, std::uint32_t address, unsigned width, std::uint32_t &value) noexcept {
     auto &self = *static_cast<Device *>(opaque);
     ++self.reads;
-    self.addresses.push_back({.address = address, .width = width});
+    self.last = {.address = address, .width = width};
     if (width != 4) { return false; }
     if (self.core != nullptr) {
       const auto state = self.core->state();
@@ -245,7 +245,6 @@ void callbacks_and_faults() {
   fixture::Machine machine(program, 0x10000, {.owner = &device, .read = &Device::read});
   device.core = machine.core.get();
   device.yield = true;
-  device.addresses.reserve(16);
   machine.prepare();
   auto registers = machine.core->registers();
   constexpr std::uint32_t io_address = 0xf0000000;
@@ -256,8 +255,7 @@ void callbacks_and_faults() {
       result.execution == armv5::ExecutionState::yielded && result.progress.instructions == 2 &&
           machine.core->registers().r[2] == io_address && machine.core->registers().r[3] == 0,
       "callback yield must complete current instruction only");
-  fixture::require(device.addresses ==
-                       std::vector<Device::Read>{{.address = io_address, .width = 4}},
+  fixture::require(device.last == Device::Read{.address = io_address, .width = 4},
                    "callback address/width");
   fixture::require(device.reads == 1 && device.reentry,
                    "callback prefix inspection/reentry rejection");
@@ -271,7 +269,9 @@ void callbacks_and_faults() {
   device.refuse = true;
   device.yield = false;
   const auto fault = machine.core->run(3);
-  fixture::require(fault.fault.kind == armv5::Fault::Kind::memory &&
+  fixture::require(device.reads == 2 &&
+                       device.last == Device::Read{.address = io_address, .width = 4} &&
+                       fault.fault.kind == armv5::Fault::Kind::memory &&
                        fault.fault.address == io_address && fault.progress.instructions == 1 &&
                        machine.core->registers().r[15] == program.address() + 4,
                    "callback fault exact prefix/context");
@@ -288,6 +288,71 @@ void callbacks_and_faults() {
   (void)last.run(1);
   fixture::require(last.core->run(1).fault.kind == armv5::Fault::Kind::unprepared,
                    "undeclared fallthrough must fault on next admission");
+}
+
+void disjoint_code_aliases() {
+  fixture::Program body;
+  body.word(fixture::transfer(false, false, 1, 0, 0));
+  body.word(fixture::branch(body.pc(), {.address = body.pc()}));
+  constexpr std::uint32_t entry = 0x1000;
+  constexpr std::uint32_t low = 0x2000;
+  constexpr std::uint32_t alias = 0x3000;
+  constexpr std::uint32_t data = 0x8000;
+  constexpr std::size_t word = sizeof(std::uint32_t);
+  const auto code = std::span(body.bytes());
+  const std::array spans{
+      armv5::CodeSpan{.address = entry, .bytes = code, .processor_modes = {}},
+      armv5::CodeSpan{.address = low, .bytes = code, .processor_modes = {}},
+      armv5::CodeSpan{.address = alias, .bytes = code.last(word), .processor_modes = {}}};
+  const std::array entries{entry, low, alias};
+  const std::array variants{armv5::CodeVariant{.spans = spans, .entries = entries}};
+  const auto image = armv5::Core::compile({.identity = "reverse-code-aliases",
+                                           .variants = variants,
+                                           .layouts = {},
+                                           .transitions = {},
+                                           .interrupt_vectors = {}});
+  // Code occupies words [0,2) and [3,5). A third mapping aliases word one.
+  constexpr std::array protected_words{true, true, false, true, true, false};
+  for (std::size_t index = 0; index < protected_words.size(); ++index) {
+    std::array<std::byte, protected_words.size() * word> storage{};
+    auto bytes = std::span(storage);
+    std::ranges::copy(code, bytes.begin());
+    std::ranges::copy(code, bytes.subspan(3 * word).begin());
+    const std::array regions{armv5::Memory::Region{.address = entry,
+                                                   .bytes = bytes.subspan(3 * word, code.size()),
+                                                   .readable = true,
+                                                   .writable = false,
+                                                   .executable = true},
+                             armv5::Memory::Region{.address = low,
+                                                   .bytes = bytes.first(code.size()),
+                                                   .readable = true,
+                                                   .writable = false,
+                                                   .executable = true},
+                             armv5::Memory::Region{.address = alias,
+                                                   .bytes = bytes.subspan(word, word),
+                                                   .readable = true,
+                                                   .writable = false,
+                                                   .executable = true},
+                             armv5::Memory::Region{.address = data,
+                                                   .bytes = bytes,
+                                                   .readable = true,
+                                                   .writable = true,
+                                                   .executable = false}};
+    armv5::Core core({.regions = regions, .generation = 0});
+    core.reset(entry);
+    auto registers = core.registers();
+    registers.r[0] = data + static_cast<std::uint32_t>(index * word);
+    registers.r[1] = 1;
+    core.set_registers(registers);
+    (void)core.install(image, 0);
+    const auto result = core.run(2);
+    fixture::require(protected_words[index]
+                         ? result.fault.kind == armv5::Fault::Kind::changed_code &&
+                               result.fault.address == registers.r[0]
+                         : result.execution == armv5::ExecutionState::ready &&
+                               result.progress.instructions == 2,
+                     "only stores into the union of installed code revoke execution");
+  }
 }
 
 void aliases_and_transitions() {
@@ -383,6 +448,7 @@ int main() {
       }
     }
     callbacks_and_faults();
+    disjoint_code_aliases();
     aliases_and_transitions();
     consumer_binding();
     interrupts();
