@@ -592,10 +592,11 @@ struct Core::Impl {
   [[nodiscard]] bool code_overlap(std::span<const std::byte> bytes) const {
     const HostRange access{.address = reinterpret_cast<std::uintptr_t>(bytes.data()),
                            .size = bytes.size()};
-    if (std::ranges::any_of(code_ranges,
-                            [access](HostRange code) { return overlaps(access, code); })) {
-      return true;
-    }
+    const auto first_code = std::ranges::partition_point(code_ranges, [access](HostRange code) {
+      return code.address <= access.address && access.address - code.address >= code.size;
+    });
+    if (first_code != code_ranges.end() && overlaps(access, *first_code)) { return true; }
+    if (code_backings.empty()) { return false; }
     for (std::size_t index = 0; index < regions.size(); ++index) {
       const auto &mapping = regions[index];
       if (mapping.mapping_fd < 0) { continue; }
@@ -1179,7 +1180,7 @@ struct Core::Impl {
 
   void remember_resident(const detail::Variant &variant) {
     // Single-piece spans give a one-to-one byte check on every reuse.
-    if ((fetch_ready & 2U) == 0 || code_ranges.size() != variant.spans.size() ||
+    if ((fetch_ready & 2U) == 0 || code_bindings.size() != variant.spans.size() ||
         binding->image->options.memory_mode != CompileOptions::MemoryMode::exact) {
       return;
     }
@@ -1377,6 +1378,25 @@ struct Core::Impl {
       return static_cast<ViewPlan *>(context)->translated(address);
     }
   };
+
+  // Guest spans can alias or map in reverse order. Keep bindings in declaration
+  // order for fetch checks and index the union of their host bytes for stores.
+  void index_code_ranges() {
+    std::ranges::sort(code_ranges, {}, &HostRange::address);
+    std::size_t count{};
+    for (const auto range : code_ranges) {
+      if (count != 0) {
+        auto &last = code_ranges[count - 1];
+        const auto offset = range.address - last.address;
+        if (offset <= last.size) {
+          last.size = std::max(last.size, offset + range.size);
+          continue;
+        }
+      }
+      code_ranges[count++] = range;
+    }
+    code_ranges.resize(count);
+  }
 
   void collect_code_backings() {
     code_backings.clear();
@@ -1840,6 +1860,7 @@ PreparationReport Core::install(const NativeImage &image, std::uint32_t variant)
     return image.report();
   }
   impl_->validate_code(*found);
+  impl_->index_code_ranges();
   impl_->collect_code_backings();
   impl_->validate_layout(*found);
   impl_->build_view(*image.impl_->image, *found);
