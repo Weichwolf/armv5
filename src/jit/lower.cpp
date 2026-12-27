@@ -433,6 +433,11 @@ void Lowering::guard(llvm::Value *valid,
                      Signal signal,
                      llvm::Value *address) {
   auto *ordinary = block("continue");
+  if (poll_fallback_ != nullptr) {
+    cold_branch(valid, ordinary, poll_fallback_);
+    ir_.SetInsertPoint(ordinary);
+    return;
+  }
   auto *cold = block("refusal");
   cold_branch(valid, ordinary, cold);
   ir_.SetInsertPoint(cold);
@@ -466,6 +471,8 @@ void Lowering::branch_yield(Values values, llvm::Value *target, bool exchange) {
 void Lowering::signal_guard(const Instruction &instruction,
                             Values values,
                             llvm::Value *old_status) {
+  // A polling trial cannot call out. Every miss rejoins the ordinary path.
+  if (poll_fallback_ != nullptr) { return; }
   auto *ordinary = block("continue");
   auto *cold = block("event");
   cold_branch(ir_.CreateICmpEQ(pending_signal_, c32(0)), ordinary, cold);

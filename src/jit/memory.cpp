@@ -108,6 +108,11 @@ llvm::Value *Lowering::virtual_access(
       instruction.operation == Operation::single && (instruction.word & 0x01200000) == 0x00200000;
   const auto [valid, bias] = cached_address(address, operation, mode_ != user_mode && !user);
   auto *hit = block("translation.hit");
+  if (poll_fallback_ != nullptr) {
+    cold_branch(valid, hit, poll_fallback_);
+    ir_.SetInsertPoint(hit);
+    return mapped_access(address, width, bias, operation, value);
+  }
   auto *miss = block("translation.miss");
   auto *merge = block("translation.result");
   cold_branch(valid, hit, miss);

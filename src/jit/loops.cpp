@@ -164,82 +164,95 @@ void Lowering::loop_grant(Block &body) {
   ir_.SetInsertPoint(fallback);
 }
 
-namespace {
-bool register_compare(const Instruction &op) {
-  constexpr std::uint32_t compare_mask = 0x0ff0fff0;
-  constexpr std::uint32_t compare = 0x01500000;
-  return op.operation == Operation::alu && (op.word & compare_mask) == compare;
-}
+bool Lowering::poll_read(const Instruction &op) {
+  constexpr std::uint32_t load = 1U << 20;
+  constexpr std::uint32_t banked = 1U << 22;
+  switch (op.operation) {
+    case Operation::single:
+    case Operation::extra: return transfer_plan(op).reading;
+    case Operation::multiple: return (op.word & (load | banked)) == load;
+    default: return false;
+  }
 }
 
-// The first CMP sets all four flags. Later conditional compares therefore
-// produce the same result on each taken turn. A naturally aligned load fits
-// in one translation granule, including both words of an LDRD.
-void Lowering::ram_poll_grant(Block &body) {
-  constexpr unsigned short_loop = 3;
-  constexpr unsigned long_loop = 4;
+// Only follow fallthroughs and the closing backedge. A predicated instruction
+// with a variable cost would make the period depend on the path taken.
+std::size_t Lowering::ram_poll_length(std::size_t first) const {
+  constexpr std::size_t scan_limit = 64;
   constexpr unsigned always = 14;
-  constexpr unsigned pc = 15;
-  constexpr unsigned word_bytes = 4;
-  const auto count = body.end - body.first;
-  if (count != short_loop && count != long_loop) { return; }
+  const auto length = std::min(code_.size() - first, scan_limit);
+  auto next = code_[first].pc;
+  std::size_t count = 0;
+  bool reads = false;
+  for (std::size_t offset = 0; offset < length; ++offset) {
+    const auto &op = code_[first + offset];
+    if (op.pc != next || op.exchange || op.link) { break; }
+    next = op.next();
+    const auto predicate = op.word >> condition_shift;
+    if (op.operation == Operation::branch) {
+      if (op.target == code_[first].pc) {
+        count = offset + 1;
+        break;
+      }
+      if (predicate == always) { break; }
+      continue;
+    }
+    if (op.terminates || (op.cycles != 1 && predicate != always)) { break; }
+    if (op.operation == Operation::alu) { continue; }
+    if (!poll_read(op)) { break; }
+    reads = true;
+  }
+  return reads ? count : 0;
+}
+
+void Lowering::ram_poll_grant(Block &body) {
+  const auto count = ram_poll_length(body.first);
+  if (count == 0) { return; }
   const auto ops = std::span(code_).subspan(body.first, count);
-  const auto &read = ops.front();
-  const auto &branch = ops.back();
-  if ((read.operation != Operation::extra && read.operation != Operation::single) ||
-      (read.word >> condition_shift) != always || branch.operation != Operation::branch ||
-      branch.link || branch.exchange || branch.target != read.pc ||
-      (ops[1].word >> condition_shift) != always ||
-      !std::ranges::all_of(ops.subspan(1, count - 2), register_compare)) {
-    return;
-  }
-  const auto plan = transfer_plan(read);
-  if (!plan.reading || plan.writeback || plan.register_offset || plan.width != word_bytes ||
-      plan.base == pc || plan.destination + plan.count > pc ||
-      (plan.base >= plan.destination && plan.base < plan.destination + plan.count)) {
-    return;
-  }
-  auto final = body.head.values;
-  auto *delta = transfer_offset(read, final, plan);
-  auto *base = final.r[plan.base];
-  auto *address = plan.up ? ir_.CreateAdd(base, delta) : ir_.CreateSub(base, delta);
-  const auto [hit, bias] = cached_address(address, 0, mode_ != user_mode);
-  const auto mask = (plan.count * word_bytes) - 1;
-  auto *resident = ir_.CreateAnd(hit, ir_.CreateIsNull(ir_.CreateAnd(address, c32(mask))));
-  auto *turns = ir_.CreateUDiv(ir_.CreateSub(instruction_bound_, final.instructions), c64(count));
-  auto *cycles = ir_.CreateUDiv(ir_.CreateSub(cycle_bound_, final.cycles), c64(body.cycles));
+  std::uint64_t period = 2; // The final branch takes two refill cycles.
+  for (const auto &op : ops) { period += op.operation == Operation::branch ? 1 : op.cycles; }
+  const auto initial = body.head.values;
+  auto *turns = ir_.CreateUDiv(ir_.CreateSub(instruction_bound_, initial.instructions), c64(count));
+  auto *cycles = ir_.CreateUDiv(ir_.CreateSub(cycle_bound_, initial.cycles), c64(period));
   turns = ir_.CreateIntrinsic(llvm::Intrinsic::umin, {ir_.getInt64Ty()}, {turns, cycles});
-  auto *within = ir_.CreateAnd(ir_.CreateICmpULT(final.instructions, instruction_bound_),
-                               ir_.CreateICmpULT(final.cycles, cycle_bound_));
-  auto *admit = ir_.CreateAnd(within, ir_.CreateICmpUGE(turns, c64(2)));
-  auto *sample = block("ram.poll.sample");
-  auto *fallback = block("ram.poll.ordinary");
-  cold_branch(ir_.CreateAnd(resident, admit), sample, fallback);
-  ir_.SetInsertPoint(sample);
-  for (unsigned index = 0; index < plan.count; ++index) {
-    auto *word = ir_.CreateAdd(address, c32(index * word_bytes));
-    final.r[plan.destination + index] = mapped_access(word, word_bytes, bias, 0, c32(0));
+  auto *within = ir_.CreateAnd(ir_.CreateICmpULT(initial.instructions, instruction_bound_),
+                               ir_.CreateICmpULT(initial.cycles, cycle_bound_));
+  auto *trial = block("ram.poll.trial");
+  poll_fallback_ = block("ram.poll.ordinary");
+  cold_branch(ir_.CreateAnd(within, ir_.CreateICmpUGE(turns, c64(2))), trial, poll_fallback_);
+  ir_.SetInsertPoint(trial);
+
+  // Use the normal ISA lowering with verified fetches. A translation miss,
+  // alignment fault or side exit abandons the trial before any visible effect.
+  auto final = initial;
+  for (const auto &op : ops) {
+    if (op.operation != Operation::branch) {
+      emit_instruction(op, final);
+      continue;
+    }
+    auto *taken = condition(op.word >> condition_shift, final.status);
+    auto *next = block("ram.poll.next");
+    cold_branch(op.target == ops.front().pc ? taken : ir_.CreateNot(taken), next, poll_fallback_);
+    ir_.SetInsertPoint(next);
   }
-  for (const auto &op : ops.subspan(1, count - 2)) {
-    auto *status = final.status;
-    alu(op, final);
-    final.status =
-        ir_.CreateSelect(condition(op.word >> condition_shift, status), final.status, status);
+
+  // A fixed point in the full register file including flags implies identical
+  // addresses, predicates and results until the owner's exclusive deadline.
+  // A changing first turn is still a complete, correctly executed turn.
+  constexpr unsigned pc = 15;
+  auto *same = ir_.CreateICmpEQ(final.status, initial.status);
+  for (unsigned index = 0; index < pc; ++index) {
+    if (final.r[index] != initial.r[index]) {
+      same = ir_.CreateAnd(same, ir_.CreateICmpEQ(final.r[index], initial.r[index]));
+    }
   }
-  auto *repeat = block("ram.poll.repeat");
-  auto *done = block("ram.poll.exit");
-  ir_.CreateCondBr(condition(branch.word >> condition_shift, final.status), repeat, done);
-  ir_.SetInsertPoint(done);
-  auto leave = final;
-  leave.instructions = ir_.CreateAdd(final.instructions, c64(count));
-  leave.cycles = ir_.CreateAdd(final.cycles, c64(body.cycles - 2));
-  edge(leave, branch.next());
-  ir_.SetInsertPoint(repeat);
-  final.instructions = ir_.CreateAdd(final.instructions, ir_.CreateMul(turns, c64(count)));
-  final.cycles = ir_.CreateAdd(final.cycles, ir_.CreateMul(turns, c64(body.cycles)));
-  final.r[pc] = c32(read.pc);
+  turns = ir_.CreateSelect(same, turns, c64(1));
+  final.instructions = ir_.CreateAdd(initial.instructions, ir_.CreateMul(turns, c64(count)));
+  final.cycles = ir_.CreateAdd(initial.cycles, ir_.CreateMul(turns, c64(period)));
+  final.r[pc] = c32(ops.front().pc);
   jump(body.head, final);
-  ir_.SetInsertPoint(fallback);
+  ir_.SetInsertPoint(poll_fallback_);
+  poll_fallback_ = nullptr;
 }
 
 void Lowering::stable_poll_grant(Block &body) {

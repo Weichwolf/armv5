@@ -1335,3 +1335,31 @@ The combined MMU-off images have the same native text sizes as main. Under
 identity mapping, the largest image is K4. Its text grows from 90,283 to
 119,369 bytes and standalone LLVM preparation from 1.609 to 3.535 seconds
 on this host.
+
+## Resident descriptor polling on macOS ARM64
+
+The authored `DescriptorPoll(false, false, false)` in
+[test/core/polling.cpp](../test/core/polling.cpp) follows a RAM pointer,
+reads three words with LDM and tests two exits. Each stationary turn
+retires eight instructions in twelve base cycles. The core runs in Exact
+mode with the MMU and stable polling enabled.
+
+On an Apple A18 Pro with Clang and LLVM 19.1.7, each process warmed the
+loop for eight turns. Each of three measurements then called `run_until`
+8,000 times with the deadline advanced by 768 turns per call. Each call
+checked both progress counters. Each measurement checked the complete
+registers and banks against their starting values and retired 49,152,000
+guest instructions in 73,728,000 base cycles. Preparation was outside the
+timed interval.
+
+| Core | Host instructions per guest instruction | Host cycles per guest instruction |
+| --- | ---: | ---: |
+| be05714 | 13.3428 | 2.9025 |
+| Read-only fixed points | 0.0756 | 0.0099 |
+
+Values are medians of six observations per build from four processes
+in ABBA order. The local measurement used Darwin thread counters, included
+the progress checks and did not pin the thread to a CPU. The long stable
+interval intentionally measures how work scales with the number of owner
+grants. Shorter intervals, changed data and device accesses still require
+ordinary instruction execution.
