@@ -92,6 +92,18 @@ std::optional<FaultSite> line_site(const Image &image,
                    .guest_pc = row.Line - 1};
 }
 
+bool contains_site(const llvm::object::ObjectFile &object,
+                   const llvm::object::SectionRef &section,
+                   std::uint64_t index,
+                   const FaultSite &site) {
+  if (!section.isText()) { return false; }
+  if (!object.isMachO()) { return section.getIndex() == index; }
+  // LLVM gives Mach-O line rows object addresses without a section index.
+  // Require the entire interval to lie in this executable section.
+  const auto offset = site.address - section.getAddress();
+  return offset < section.getSize() && site.size <= section.getSize() - offset;
+}
+
 void collect(Engine &engine,
              const Image &image,
              const llvm::object::ObjectFile &object,
@@ -110,7 +122,7 @@ void collect(Engine &engine,
       auto site = line_site(image, *lines, lines->Rows[index], lines->Rows[index + 1]);
       if (!site) { continue; }
       for (const auto &section : object.sections()) {
-        if (!section.isText() || section.getIndex() != lines->Rows[index].Address.SectionIndex) {
+        if (!contains_site(object, section, lines->Rows[index].Address.SectionIndex, *site)) {
           continue;
         }
         site->address += loaded.getSectionLoadAddress(section) - section.getAddress();

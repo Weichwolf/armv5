@@ -414,6 +414,19 @@ read and fault behavior. Mapped polling requires an already resident permitted
 uncacheable, unbuffered translation and verified instruction fetch. Both the
 instruction bound and the cycle bound apply to the entire folded prefix.
 
+In Exact mode the same option admits a read-only ARM loop over mapped RAM.
+The owner keeps RAM and mappings stable during the grant and bounds it at
+the first possible input change. The compiler follows up to 64 contiguous
+instructions along conditional fallthroughs to a direct backedge. It uses
+the ordinary arithmetic and load lowering, including multiple-register
+loads, with verified fetches and resident data translations. A side exit,
+fault check or translation miss returns to the ordinary path at the loop
+head before any callback. If a complete turn leaves the register file and
+flags unchanged, every subsequent turn reads the same addresses with the
+same predicates. The core accounts only whole turns that fit both bounds.
+A changing turn retires once. Partial turns use ordinary execution, and
+the next grant observes memory again.
+
 With the same option, `Io::poll_bit` handles a halfword input compared
 one bit at a time with an invariant RAM byte. The offer contains the first
 read cycle, turn period, full-turn limit, bit index and expected byte.

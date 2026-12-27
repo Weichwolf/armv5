@@ -355,6 +355,143 @@ void verify_mapped_poll(bool compare_ram) {
                    "Cached translation did not preserve the stable native poll or its ready exit");
 }
 
+// A descriptor addresses a three-word record. The first branch can exit
+// before the pointer is consumed. A changing accumulator must not be folded.
+struct DescriptorPoll {
+  static constexpr std::uint64_t steps = 8, period = 12;
+  static constexpr unsigned word = 4;
+  static constexpr unsigned value = 2, limit = 7, increment = 1;
+  static constexpr std::uint32_t record = 0x80, base = fixture::MmuMachine::data_virtual;
+  static constexpr std::uint32_t leave = entry + (steps * word);
+  static constexpr std::uint32_t peripheral = 0x04000000, physical = 0x00500000;
+  static constexpr std::size_t offset = 0x4000;
+
+  static fixture::Program program(bool accumulate, bool big) {
+    constexpr std::uint32_t load_record = 0xe897002c; // LDMIA r7, {r2, r3, r5}
+    fixture::Program code(entry, big);
+    code.word(fixture::transfer(true, false, 9, 1, io_offset));
+    code.word(fixture::data(8, true, 0, 9, true, ready_bit));
+    code.word(fixture::branch(code.pc(), {.address = leave}, 1));
+    code.word(fixture::transfer(true, false, 7, 4, 0));
+    code.word(load_record);
+    code.word(fixture::data(4, true, 6, accumulate ? 6U : 2U, false, 5));
+    code.word(fixture::data(10, true, 0, 6, false, 3));
+    code.word(fixture::branch(code.pc(), {.address = entry}, 3));
+    code.word(fixture::data(13, false, 8, 0, true, 1));
+    return code;
+  }
+
+  Device device{.physical_base = physical};
+  fixture::MmuMachine machine;
+
+  void put(std::uint32_t where, std::uint32_t data) {
+    fixture::put(std::span(machine.data).subspan(offset + where, word), data, machine.big);
+  }
+
+  DescriptorPoll(bool accumulate, bool external, bool big)
+      : machine({{.program = program(accumulate, big), .modes = {fixture::supervisor_mode}}},
+                {},
+                big,
+                {.owner = &device, .read = Device::read}) {
+    constexpr std::uint32_t device_section = physical | 0xc12;
+    constexpr unsigned section_shift = 20;
+    machine.first(peripheral >> section_shift, device_section);
+    put(0, base + record);
+    put(record, value);
+    put(record + word, limit);
+    put(record + (2 * word), increment);
+    const std::array variants{armv5::CodeVariant{
+        .spans = machine.spans, .entries = machine.entries, .mapping = machine.mapping()}};
+    machine.native.emplace(armv5::Core::compile({.identity = "descriptor-poll",
+                                                 .variants = variants,
+                                                 .layouts = {},
+                                                 .transitions = {},
+                                                 .interrupt_vectors = {}},
+                                                {.callbacks = {}, .stable_polling = true}));
+    device.core = machine.core.get();
+    auto regs = machine.core->registers();
+    regs.r.back() = entry;
+    regs.r[1] = external ? peripheral : base;
+    regs.r[4] = base;
+    regs.system.mapping = machine.mapping();
+    machine.core->set_registers(regs);
+    static_cast<void>(machine.core->install(machine.prepared(), 0));
+  }
+};
+
+void verify_descriptor(bool big) {
+  using Poll = DescriptorPoll;
+  Poll descriptor(false, false, big);
+  auto &core = *descriptor.machine.core;
+  const auto waiting = core.run(turns * Poll::steps);
+  auto regs = core.registers();
+  constexpr std::uint32_t flags = 0xf0000000;
+  fixture::require(waiting.progress == armv5::Progress{.instructions = turns * Poll::steps,
+                                                       .base_cycles = turns * Poll::period} &&
+                       regs.r.back() == entry && regs.r[7] == Poll::base + Poll::record &&
+                       regs.r[6] == Poll::value + Poll::increment &&
+                       (regs.cpsr & flags) == sign_bit,
+                   "The descriptor wait must retire full turns and leave unsigned lower flags");
+  constexpr auto deadline = 2 * turns * Poll::period;
+  const auto partial = core.run_until(deadline + 5);
+  fixture::require(partial.progress == armv5::Progress{.instructions = (turns * Poll::steps) + 5,
+                                                       .base_cycles = (turns * Poll::period) + 7} &&
+                       core.registers().r.back() == entry + (5 * Poll::word),
+                   "A cycle bound inside LDM must include exactly the issued memory transfer");
+  descriptor.put(Poll::record, Poll::limit);
+  const auto changed = core.run(3 + Poll::steps);
+  regs = core.registers();
+  fixture::require(changed.progress == armv5::Progress{.instructions = 3 + Poll::steps,
+                                                       .base_cycles = 5 + Poll::period - 2} &&
+                       regs.r.back() == Poll::leave && regs.r[6] == Poll::limit + Poll::increment &&
+                       (regs.cpsr & flags) == carry_bit,
+                   "Only the next record load may consume changed owner memory");
+
+  Poll counter(true, false, big);
+  const auto counted = counter.machine.core->run(Poll::steps * Poll::limit);
+  regs = counter.machine.core->registers();
+  fixture::require(counted.progress ==
+                           armv5::Progress{.instructions = Poll::steps * Poll::limit,
+                                           .base_cycles = (Poll::period * Poll::limit) - 2} &&
+                       regs.r.back() == Poll::leave && regs.r[6] == Poll::limit,
+                   "A loop-carried register must prevent folding even when all loads are stable");
+}
+
+void verify_descriptor_device() {
+  using Poll = DescriptorPoll;
+  Poll descriptor(false, true, false);
+  constexpr auto repeats = (wait_cycles + Poll::period - 1) / Poll::period;
+  const auto result = descriptor.machine.core->run_until((repeats * Poll::period) + 5);
+  fixture::require(result.progress ==
+                           armv5::Progress{.instructions = (repeats * Poll::steps) + 3,
+                                           .base_cycles = (repeats * Poll::period) + 5} &&
+                       descriptor.machine.core->registers().r.back() == Poll::leave &&
+                       descriptor.device.reads == repeats + 1,
+                   "An observable load must take the side exit on the first changed input");
+  for (unsigned turn = 0; turn <= repeats; ++turn) {
+    fixture::require(descriptor.device.issues.at(turn) == turn * Poll::period,
+                     "Descriptor I/O order changed");
+  }
+
+  Poll rebound(false, false, false);
+  auto &core = *rebound.machine.core;
+  const auto wait = core.run(Poll::steps * turns);
+  fixture::require(wait.progress.base_cycles == Poll::period * turns,
+                   "Descriptor RAM did not reach its next issue");
+  // Replace the pointer after a grant. LDM's first word is now an observable
+  // device read. The same device refuses the next word of that instruction.
+  constexpr auto load_pc = entry + (4 * Poll::word);
+  rebound.device.poll_pc = load_pc;
+  rebound.put(0, Poll::peripheral + io_offset);
+  const auto refused = core.run(Poll::steps * turns);
+  fixture::require(refused.fault.kind == armv5::Fault::Kind::memory &&
+                       refused.fault.address == Poll::physical + io_offset + Poll::word &&
+                       refused.progress == armv5::Progress{.instructions = 4, .base_cycles = 4} &&
+                       core.registers().r.back() == load_pc && rebound.device.reads == 1 &&
+                       rebound.device.issues.front() == (Poll::period * turns) + 4,
+                   "A replaced record must preserve the first read and the exact LDM fault");
+}
+
 struct BitDevice {
   static constexpr unsigned selector = 5, period = 10, waiting = 3;
   static constexpr unsigned sample = 0x3200, match = sample | (1U << selector);
@@ -436,6 +573,9 @@ void verify_bit_poll(unsigned grant, bool split = false) {
 } // namespace
 
 void stable_polling() {
+  verify_descriptor_device();
+  verify_descriptor(false);
+  verify_descriptor(true);
   verify_bit_poll(BitDevice::waiting);
   verify_bit_poll(BitDevice::waiting, true);
   verify_bit_poll(2);
