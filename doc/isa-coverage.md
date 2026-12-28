@@ -59,13 +59,13 @@ checked through `Core::lower`; no private decoder or alternate executor is used.
 | Exact bit polling | `test/core/polling.cpp` checks full, partial and declined halfword polling against an invariant byte, the final shifting and comparison results, and exit on the matching sample. |
 | Full virtual address-space backing | The guarded b1 baseline is retained in the results. One 4 GiB benchmark fixture now runs Exact and Direct with MMU off, identity sections and non-identity sections. |
 | Direct host-MMU views | Qualified on Linux x86-64; counters and eligibility limits in `benchmarks.md`. `test/core/views.cpp` covers section/large/small/tiny mappings, domains/AP, FCSE, privilege, subpages and lockdown; `test/core/direct.cpp` covers real faults, TCM, aliases, stale TLB, snapshots and I/O fallback. `test/isa/mapped.cpp` covers typed ARM/Thumb accesses and `test/isa/aliases.cpp` exercises optimized physical-alias and wrap dependencies. |
-| Exact MMU translation cache | Public ISA/core fixtures retained; added unified-TLB replacement, execute-permission loss between units, loop-tail fetch faults across code pages and same-page undeclared backing-hole regressions, plus optimized alias/wrap/copy checks in Exact and Direct. Counters and qualification in `benchmarks.md`. |
+| Exact MMU translation cache | Tests cover retention across write-buffer drains, reset with a missing descriptor, unified-TLB replacement, execute-permission loss between units, loop-tail fetch faults across code pages and same-page undeclared backing-hole regressions, plus optimized alias/wrap/copy checks in Exact and Direct. Counters and qualification in `benchmarks.md`. |
 | Exact ARM partitions | `test/core/units.cpp` checks fallthrough and direct, register and yielding PC transfers, IRQ return, translated fetches, holes, snapshots, code validation and deterministic artifacts. The consumer and preparation fixtures check streamed reuse and alias revocation across units. Thumb retains the existing mode unit. |
 | Parallel preparation | Four-thread `lower`/`load`/`bind` test compares serial artifacts/bitcode and executes independently bound images. Partitioned parallel native preparation remains open. |
 | Cross-unit flag liveness | Pending before CoreMark |
 | CoreMark 1.0 external reference point | After those optimization steps |
 | Sanitizer qualification of own and generated code | After A5; pending |
-| macOS ARM64 semantics and counters | Focused Exact alias, callback, loop, MMU and snapshot tests pass on LLVM 19.1.7. Full ISA and core suites stop at Direct native range and fault-site admission. Host qualification remains open. |
+| macOS ARM64 semantics and counters | Focused Exact alias, callback, loop, MMU and snapshot tests pass on LLVM 19.1.7. The full Release ISA and core suites and all six benchmark invocations pass after the Mach-O range fix. Final host qualification remains open. |
 
 Qualification covers operation classes, addressing families, architectural modes
 and numeric boundaries through the fixtures named above. It does not claim an

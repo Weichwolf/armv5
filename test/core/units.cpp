@@ -3,6 +3,7 @@
 #include "armv5/memory.hpp"
 #include "support/isa.hpp"
 #include "support/mmu.hpp"
+#include "support/modes.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +16,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 namespace {
 using fixture::require;
@@ -217,6 +219,77 @@ void translated_units() {
   refused([&] { (void)machine.core->install(native, 0); }, "bytes differ");
 }
 
+void fragmented_fetch(bool measure) {
+  constexpr std::uint32_t drain_writes = 0xee072f9a;
+  constexpr std::uint32_t stride = 64;
+  const unsigned ranges = measure ? 512U : 12U;
+  fixture::Program body(entry);
+  body.word(increment);
+  body.word(drain_writes);
+  body.word(fixture::branch(body.pc(), {.address = entry}));
+  std::vector<fixture::ModeProgram> programs{{.program = body, .modes = {supervisor}}};
+  for (unsigned i = 1; i < ranges; ++i) {
+    fixture::Program leaf(entry + (i * stride));
+    leaf.word(fixture::branch(leaf.pc(), {.address = entry}));
+    programs.push_back({.program = leaf, .modes = {supervisor}});
+  }
+  fixture::MmuMachine machine(programs);
+  const std::array variants{armv5::CodeVariant{
+      .spans = machine.spans, .entries = machine.entries, .mapping = machine.mapping()}};
+  const auto native = armv5::Core::compile({.identity = "fragmented-fetch",
+                                            .variants = variants,
+                                            .layouts = {},
+                                            .transitions = {},
+                                            .interrupt_vectors = {}},
+                                           {.callbacks = {}, .arm_unit_bytes = 4096});
+  auto regs = machine.core->registers();
+  regs.system.mapping = machine.mapping();
+  regs.r[pc] = entry;
+  machine.core->set_registers(regs);
+  (void)machine.core->install(native, 0);
+  const auto warm = machine.core->run(3);
+  require(warm.execution == armv5::ExecutionState::ready && warm.progress.instructions == 3 &&
+              machine.core->registers().r[0] == 1 && machine.core->registers().r[pc] == entry,
+          "initial maintenance and retained fetch");
+  require(warm.progress.base_cycles == 5, "ADD, write-buffer drain and B cost five cycles");
+  // Drop the descriptor without invalidating the processor's TLB. The first
+  // fetch has already committed the section, including the other fragments.
+  machine.first(0, 0);
+  if (measure) {
+    std::cout << "spans=" << ranges << " preparation_s=" << native.report().seconds
+              << " bytes=" << native.report().native_bytes << '\n';
+  }
+  auto expected = 1U;
+  const auto turns = measure ? 16384U : 17U;
+  for (unsigned i = 0; i < (measure ? 9U : 1U); ++i) {
+    const auto begin = Clock::now();
+    const auto result = machine.core->run(std::uint64_t{3} * turns);
+    const auto ns = std::chrono::duration<double, std::nano>(Clock::now() - begin).count();
+    expected += turns;
+    require(
+        result.execution == armv5::ExecutionState::ready &&
+            result.progress == armv5::Progress{.instructions = std::uint64_t{3} * turns,
+                                               .base_cycles = warm.progress.base_cycles * turns} &&
+            machine.core->registers().r[0] == expected && machine.core->registers().r[pc] == entry,
+        "maintenance changed a retained fetch or the retirement boundary");
+    if (measure) {
+      std::cout << "instructions=" << result.progress.instructions
+                << " cycles=" << result.progress.base_cycles
+                << " ns_per_gi=" << ns / static_cast<double>(result.progress.instructions) << '\n';
+    }
+  }
+  if (!measure) {
+    const auto saved = machine.core->save();
+    machine.core->restore(saved);
+    const auto result = machine.core->run(3);
+    require(result.progress == warm.progress && machine.core->registers().r[0] == expected + 1,
+            "restore lost the retained section");
+    machine.core->reset(entry);
+    machine.core->set_registers(regs);
+    refused([&] { (void)machine.core->install(native, 0); }, "cannot be validated");
+  }
+}
+
 enum class Layout : std::uint8_t { variants, partitions, whole };
 
 void compare(Layout layout, bool measure) {
@@ -313,11 +386,16 @@ void compare(Layout layout, bool measure) {
 
 int main(int argc, char **argv) try {
   const bool measure = argc == 2 && std::string_view(argv[1]) == "--measure";
-  require(argc == 1 || measure, "usage: armv5_units_test [--measure]");
+  if (argc == 2 && std::string_view(argv[1]) == "--measure-fetches") {
+    fragmented_fetch(true);
+    return 0;
+  }
+  require(argc == 1 || measure, "usage: armv5_units_test [--measure|--measure-fetches]");
   if (!measure) {
     spanning_code();
     interrupt_resume();
     translated_units();
+    fragmented_fetch(false);
     device_transfer();
   }
   for (auto layout : {Layout::variants, Layout::partitions, Layout::whole}) {

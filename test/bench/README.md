@@ -147,3 +147,17 @@ This deliberately tiny program measures the cost of frequent transfers. Keep
 small loops in one unit when practical. Partitioning limits the scope of each
 compilation, at the cost of extra entry code and register materialization on
 transfers between units.
+
+### Fragmented MMU code
+
+Run `build/armv5_units_test --measure-fetches` to measure a write-buffer drain
+in a variant with 512 executable spans and 4 KiB ARM units. The program executes
+ADD, MCR and B, sharing one section translation with the other declared entries.
+After one warm turn the caller removes the descriptor from memory while the
+processor retains its TLB entry. Each of nine intervals checks 49,152 retired
+instructions, 81,920 nominal cycles, the accumulator and the PC. Preparation
+and installation stay outside these intervals.
+
+This workload makes a needless full walk of executable bindings expensive.
+The shorter default test also exercises snapshot restore with a retained TLB
+entry and checks rejection of the missing mapping after reset.
