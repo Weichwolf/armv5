@@ -394,6 +394,17 @@ struct Core::Impl {
     }
   }
 
+  void refresh_translations() {
+    // An ordinary native return does not change a retained translation.
+    // Fills and invalidations clear the proof at the MMU boundary. Mapping
+    // writes use mapping_change, while Direct can also switch host views.
+    if (binding->image->options.memory_mode == CompileOptions::MemoryMode::direct ||
+        translation_generation != mmu.generation) {
+      clear_translations();
+      reconcile_view();
+    }
+  }
+
   bool internal_event() {
     const auto signal = static_cast<detail::Signal>(runtime.signal);
     const auto returning_mode = runtime.cpsr & mode_bits;
@@ -450,8 +461,7 @@ struct Core::Impl {
         runtime.signal = static_cast<std::uint32_t>(detail::Signal::none);
         return true;
       case detail::Signal::redispatch:
-        clear_translations();
-        reconcile_view();
+        refresh_translations();
         runtime.signal = static_cast<std::uint32_t>(detail::Signal::none);
         return true;
       case detail::Signal::software_interrupt:

@@ -186,17 +186,24 @@ fetch. The caller sees ordinary stops and real variant transitions. A yield from
 a PC load stays at the issuing instruction's retirement boundary.
 
 Exact preparation emits checked and fetch-qualified mode/state units. Cold
-qualification consults the actual unified TLB without filling it or calling I/O:
-every installed code binding must retain its physical backing and permission.
-User and privileged validity are independent. The current proof conservatively
-covers all code in the variant. Qualified units omit known-instruction fetches;
-unknown targets retain exact validation. An initial real fetch can leave cold
-before retirement to select the newly qualified unit. TLB insertion/replacement,
-invalidation, mapping or lockdown changes, installation and owner restore/rebind
-invalidate the proof. A data-side TLB change leaves after the complete instruction;
-PC loads and exception returns finish their architectural transfer before the
-owner requalifies. Unqualified units retain precise per-instruction fetch faults, including the
-counter and branch of a counted loop.
+qualification consults the actual unified TLB without filling it or calling I/O.
+Every installed code binding must retain its physical backing and permission.
+User and privileged validity are independent. The proof covers all code in the
+variant. Qualified units omit known-instruction fetches. Unknown targets retain
+exact validation. An initial real fetch can leave before retirement to select
+the newly qualified unit.
+
+The native dispatcher keeps this proof and the derived data translations across
+ordinary Exact returns in the same TLB generation. A write-buffer drain leaves
+the entries intact. Writing the lockdown victim changes subsequent replacement
+choices. A fill, replacement or invalidation discards the proof at the MMU
+boundary. Mapping changes, installation, restore and rebind still have their
+own validation paths. Direct retains its host view checks on redispatch.
+
+A data-side TLB change leaves after the complete instruction. PC loads and
+exception returns finish their architectural transfer before the owner
+requalifies. Unqualified units retain precise per-instruction fetch faults,
+including the counter and branch of a counted loop.
 
 A derived direct-mapped data translation cache avoids the lookup/permission/storage
 helpers on Exact hits. Each privilege has independent read and write tags with
