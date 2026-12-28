@@ -35,6 +35,8 @@ enum class Signal : std::uint8_t {
   mmu_callback,
   mmu_prefetch_abort,
   mmu_change,
+  next_unit,
+  yielded_unit,
   wait
 };
 

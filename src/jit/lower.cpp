@@ -311,6 +311,8 @@ Lowering::Lowering(Image &image,
       thumb_(unit.thumb),
       direct_mode_(unit.direct),
       verified_fetch_(unit.verified),
+      unit_base_(unit.base),
+      unit_bytes_(unit.thumb ? 0 : image.options.arm_unit_bytes),
       runtime_(function_->getArg(0)) {
   function_->addFnAttr(llvm::Attribute::NoUnwind);
   // Clang's function sanitizer reads before an indirect call target, even
@@ -522,7 +524,26 @@ Values Lowering::entry_values() {
   return values;
 }
 
+bool Lowering::local_target(std::uint32_t address) const {
+  if (indices_.contains(address)) { return true; }
+  if (unit_bytes_ == 0 || (address & 3) != 0) { return false; }
+  // A transition can also name an address in the source variant. Keep
+  // the same preference for local code regardless of unit boundaries.
+  return std::ranges::any_of(variant_.spans, [this, address](const Span &span) {
+    return !span.thumb && address >= span.address && address - span.address < span.bytes.size() &&
+           std::ranges::find(span.modes, mode_) != span.modes.end();
+  });
+}
+
 void Lowering::unknown_target(Values values, llvm::Value *target, Signal bound_signal) {
+  if (unit_bytes_ != 0) {
+    // The next native entry checks its own address switch. A hole goes
+    // through its regular unprepared entry and the architectural fetch.
+    values.r[15] = target;
+    exit(
+        values, bound_signal == Signal::yielded ? Signal::yielded_unit : Signal::next_unit, target);
+    return;
+  }
   auto *previous_signal = pending_signal_;
   values.r[15] = target;
   auto *bound = block("bound");
@@ -553,7 +574,8 @@ void Lowering::edge(Values values, std::uint32_t target) {
     return;
   }
   for (const auto &transition : image_.transitions) {
-    if (transition.source_variant == variant_.id && transition.address == target) {
+    if (transition.source_variant == variant_.id && transition.address == target &&
+        !local_target(target)) {
       exit(values, Signal::transfer, c32(target));
       return;
     }
@@ -639,7 +661,7 @@ void Lowering::emit_indirect_transfer() {
   }
   std::set<std::uint32_t> destinations;
   for (const auto &transition : image_.transitions) {
-    if (transition.source_variant != variant_.id || indices_.contains(transition.address) ||
+    if (transition.source_variant != variant_.id || local_target(transition.address) ||
         !destinations.insert(transition.address).second) {
       continue;
     }
@@ -652,12 +674,22 @@ void Lowering::emit_indirect_transfer() {
   unknown_target(values, target);
 }
 
+std::pair<std::size_t, std::size_t> Lowering::unit_offsets(const Span &span) const {
+  if (unit_bytes_ == 0) { return {0, span.bytes.size()}; }
+  const auto limit = std::uint64_t{unit_base_} + unit_bytes_;
+  if (span.address >= limit) { return {}; }
+  const auto first = std::max(span.address, unit_base_) - span.address;
+  const auto end = std::min<std::size_t>(span.bytes.size(), limit - span.address);
+  return {std::min<std::size_t>(first, end), end};
+}
+
 void Lowering::read_code() {
   for (const auto &span : variant_.spans) {
     if (span.thumb != thumb_ || std::ranges::find(span.modes, mode_) == span.modes.end()) {
       continue;
     }
-    for (std::size_t offset = 0; offset < span.bytes.size(); offset += thumb_ ? 2 : 4) {
+    const auto [begin, end] = unit_offsets(span);
+    for (std::size_t offset = begin; offset < end; offset += thumb_ ? 2 : 4) {
       const auto pc = span.address + static_cast<std::uint32_t>(offset);
       indices_.emplace(pc, code_.size());
       if (thumb_) {
@@ -1102,7 +1134,10 @@ void setup_module(llvm::Module &module, llvm::DIBuilder &debug) {
 std::string unit_name(const Image &image, const Unit &unit) {
   const auto &variant = image.variants[unit.variant];
   const auto *const suffix = unit.verified ? "f" : "e";
-  return "armv5_" + image.key + "_v" + std::to_string(variant.id) + "_m" +
+  const auto partition = unit.thumb || image.options.arm_unit_bytes == 0
+                             ? std::string{}
+                             : "_p" + std::to_string(unit.base);
+  return "armv5_" + image.key + "_v" + std::to_string(variant.id) + partition + "_m" +
          std::to_string(unit.mode) + (unit.thumb ? "t" : "a") + (unit.direct ? "d" : suffix);
 }
 

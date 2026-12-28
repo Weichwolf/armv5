@@ -170,6 +170,21 @@ transitions. The native binding indexes declarations by source variant and targe
 address. Selection still checks the live CP15 mapping for each candidate at that
 address.
 
+In Exact mode the consumer may bound ARM compilation with
+`CompileOptions::arm_unit_bytes`. Zero keeps each ARM mode together. A power of
+two from 4 through 2^31 emits units only for occupied aligned address ranges.
+A span may cross a range boundary. Thumb code remains together, including
+paired branch halves. The size participates in the image identity and each ARM
+partition has its base in the export name.
+
+A variant still describes one installation and one coherent set of executable
+bytes. Its sparse index selects a native entry by processor mode and aligned
+PC. Crossing ranges materializes registers but preserves the time budget and
+fetch proof. Local instructions take precedence over overlapping transition
+targets. A missing range uses the mode's checked missing-PC path at the next
+fetch. The caller sees ordinary stops and real variant transitions. A yield from
+a PC load stays at the issuing instruction's retirement boundary.
+
 Exact preparation emits checked and fetch-qualified mode/state units. Cold
 qualification consults the actual unified TLB without filling it or calling I/O:
 every installed code binding must retain its physical backing and permission.

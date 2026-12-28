@@ -110,6 +110,36 @@ struct ReusedUnits {
   }
 };
 
+void two_arm_units() {
+  fixture::Program code;
+  code.word(fixture::data(4, false, 0, 0, true, 1));
+  code.word(fixture::branch(code.pc(), {.address = code.address()}));
+  fixture::Machine machine(code);
+  const auto image = machine.image(false);
+  const armv5::CompileOptions options{.callbacks = {}, .arm_unit_bytes = 4};
+  UnitBuilder builder;
+  auto engine = builder.engine;
+  const auto first = armv5::Core::compile(
+      image,
+      options,
+      {.owner = &builder, .emit = UnitBuilder::emit, .finish = UnitBuilder::finish});
+  ReusedUnits cached{.cached = builder.symbols, .lifetime = std::move(engine), .names = {}};
+  const auto second = armv5::Core::compile(image,
+                                           options,
+                                           {.owner = &cached,
+                                            .emit = ReusedUnits::emit,
+                                            .finish = ReusedUnits::finish,
+                                            .reuse = ReusedUnits::reuse});
+  for (const auto *native : {&first, &second}) {
+    machine.core->reset(code.address());
+    (void)machine.core->install(*native, 0);
+    fixture::require(machine.run(7).progress ==
+                             armv5::Progress{.instructions = 7, .base_cycles = 13} &&
+                         machine.core->registers().r[0] == 4,
+                     "streamed unit selection changed at reuse");
+  }
+}
+
 void partitioned_binding() {
   constexpr std::uint32_t arm_entry = 0x1000;
   constexpr std::uint32_t thumb_entry = 0x2000;
@@ -317,6 +347,7 @@ void consumer_binding() {
   cached_binding(false);
   cached_binding(true);
   partitioned_binding();
+  two_arm_units();
   predicate_control_flow();
   shared_indirect_targets();
 }

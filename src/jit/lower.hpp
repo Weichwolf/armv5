@@ -105,6 +105,8 @@ private:
   std::uint32_t mode_;
   bool thumb_, direct_mode_;
   bool verified_fetch_;
+  std::uint32_t unit_base_, unit_bytes_;
+  [[nodiscard]] bool local_target(std::uint32_t address) const;
   bool admitted_path_ = false;
   std::uint32_t emitting_pc_ = 0;
   llvm::Value *runtime_, *instruction_bound_{nullptr}, *cycle_bound_{nullptr}, *direct_{nullptr};
@@ -199,6 +201,7 @@ private:
   void unknown_target(Values values, llvm::Value *target, Signal bound = Signal::none);
   Values entry_values();
   Instruction thumb_instruction(std::uint32_t pc, std::uint16_t word);
+  [[nodiscard]] std::pair<std::size_t, std::size_t> unit_offsets(const Span &span) const;
   void read_code();
   void validate_thumb_prefix(const Instruction &instruction) const;
   void validate_thumb_links();
