@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace armv5::detail {
@@ -20,18 +21,25 @@ struct Span {
   bool thumb;
 };
 
+struct ArmUnit {
+  std::pair<std::uint32_t, std::uint32_t> key; // processor mode and aligned byte address
+  std::size_t index;
+};
+
 struct Variant {
   std::uint32_t id;
   std::vector<Span> spans;
   std::vector<std::uint32_t> entries;
   std::vector<RegionLayout> layout;
   Registers::System::Mapping mapping;
+  std::vector<ArmUnit> arm_units;
 };
 
 struct Unit {
   std::size_t variant;
   std::uint32_t mode;
   bool thumb, direct = false, verified = false;
+  std::uint32_t base = 0;
 };
 
 struct Image {

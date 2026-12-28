@@ -132,3 +132,18 @@ The final CSV columns identify memory mode and mapping and report the most
 recent cold installation duration separately from standalone LLVM preparation.
 Exact and Direct therefore use identical backing geometry. Direct uses typed
 volatile guest memory accesses to preserve physical aliases under optimization.
+
+## Exact ARM unit boundaries
+
+Run `build/armv5_units_test --measure` to compare two independent code variants,
+two 4 KiB partitions of one variant and a single native unit. Each iteration
+increments a register, branches to the second range, adds to a running sum and
+returns through a register. Each run checks the sum, PC, instruction and cycle
+totals over 262,144 iterations. The first installation and warmup run are
+outside the nine reported intervals. Each timed interval includes any required
+variant switches. Installation counts include the initial installation.
+
+This deliberately tiny program measures the cost of frequent transfers. Keep
+small loops in one unit when practical. Partitioning limits the scope of each
+compilation, at the cost of extra entry code and register materialization on
+transfers between units.

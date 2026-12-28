@@ -101,7 +101,7 @@ void Lowering::emit_cold_transfer(const Join &entry, Signal prepared_signal) {
   }
   std::set<std::uint32_t> destinations;
   for (const auto &transition : image_.transitions) {
-    if (transition.source_variant != variant_.id || indices_.contains(transition.address) ||
+    if (transition.source_variant != variant_.id || local_target(transition.address) ||
         !destinations.insert(transition.address).second) {
       continue;
     }
@@ -115,6 +115,10 @@ void Lowering::emit_cold_transfer(const Join &entry, Signal prepared_signal) {
   ir_.SetInsertPoint(invalid);
   exit(values, Signal::unsupported, target);
   ir_.SetInsertPoint(missing);
+  if (unit_bytes_ != 0 && prepared_signal == Signal::redispatch) {
+    exit(values, prepared_signal, target);
+    return;
+  }
   unknown_target(
       values, target, prepared_signal == Signal::yielded ? Signal::yielded : Signal::none);
 }

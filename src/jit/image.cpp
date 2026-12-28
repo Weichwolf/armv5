@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
@@ -92,6 +93,7 @@ Bytes input_bytes(const CodeImage &input, const CompileOptions &options) {
   out.number(static_cast<unsigned>(options.memory_mode));
   out.number(static_cast<unsigned>(options.doubleword_alignment));
   out.number(static_cast<std::uint64_t>(options.stable_polling));
+  out.number(options.arm_unit_bytes);
   out.number(options.callbacks.size());
   for (const auto &callback : options.callbacks) {
     out.number(static_cast<unsigned>(callback.role));
@@ -293,13 +295,36 @@ void validate_links(const CodeImage &input, const Image &image) {
   }
 }
 
-void append_units(Image &image, const std::set<std::pair<std::uint32_t, bool>> &modes, bool mmu) {
-  for (const auto &[mode, thumb] : modes) {
-    image.units.push_back({image.variants.size(), mode, thumb, false});
-    if (mmu) { image.units.push_back({image.variants.size(), mode, thumb, false, true}); }
-    if (image.options.memory_mode == CompileOptions::MemoryMode::direct) {
-      image.units.push_back({image.variants.size(), mode, thumb, true});
+void append_units(Image &image, Variant &variant) {
+  std::set<std::pair<std::uint32_t, bool>> modes;
+  std::set<std::pair<std::uint32_t, std::uint32_t>> partitions;
+  const auto size = image.options.arm_unit_bytes;
+  for (const auto &span : variant.spans) {
+    for (const auto mode : span.modes) {
+      if (size == 0 || span.thumb) {
+        modes.emplace(mode, span.thumb);
+        continue;
+      }
+      const auto end = std::uint64_t{span.address} + span.bytes.size();
+      for (std::uint64_t base = span.address & ~(size - 1); base < end; base += size) {
+        partitions.emplace(mode, static_cast<std::uint32_t>(base));
+      }
     }
+  }
+  const auto append = [&](std::uint32_t mode, bool thumb, std::uint32_t base) {
+    const auto index = image.variants.size();
+    image.units.push_back({index, mode, thumb, false, false, base});
+    if ((variant.mapping.control & 1) != 0) {
+      image.units.push_back({index, mode, thumb, false, true, base});
+    }
+    if (image.options.memory_mode == CompileOptions::MemoryMode::direct) {
+      image.units.push_back({index, mode, thumb, true});
+    }
+  };
+  for (const auto &[mode, thumb] : modes) { append(mode, thumb, 0); }
+  for (const auto &key : partitions) {
+    variant.arm_units.push_back({.key = key, .index = image.units.size()});
+    append(key.first, false, key.second);
   }
 }
 
@@ -325,6 +350,13 @@ Image describe(const CodeImage &input, const CompileOptions &options) {
   if (static_cast<unsigned>(options.instruction_set) >
       static_cast<unsigned>(CompileOptions::InstructionSet::thumb)) {
     refuse(input.identity, 0, "invalid prepared instruction set");
+  }
+  if (options.arm_unit_bytes != 0 &&
+      (options.arm_unit_bytes < 4 || !std::has_single_bit(options.arm_unit_bytes) ||
+       options.memory_mode != CompileOptions::MemoryMode::exact)) {
+    refuse(input.identity,
+           0,
+           "ARM unit size needs Exact memory and a power of two of at least four bytes");
   }
   if (!valid_mode(options.processor_mode)) {
     refuse(input.identity, 0, "invalid prepared processor mode");
@@ -357,7 +389,8 @@ Image describe(const CodeImage &input, const CompileOptions &options) {
                  .spans = {},
                  .entries = {variant.entries.begin(), variant.entries.end()},
                  .layout = {},
-                 .mapping = prepared_mapping(input.identity, variant, options)};
+                 .mapping = prepared_mapping(input.identity, variant, options),
+                 .arm_units = {}};
     for (const auto &span : variant.spans) {
       copy.spans.push_back(copy_span(input.identity, span, options));
     }
@@ -373,11 +406,7 @@ Image describe(const CodeImage &input, const CompileOptions &options) {
       return std::pair{first.space, first.address} < std::pair{second.space, second.address};
     });
     validate_variant(input.identity, copy);
-    std::set<std::pair<std::uint32_t, bool>> modes;
-    for (const auto &span : copy.spans) {
-      for (const auto mode : span.modes) { modes.emplace(mode, span.thumb); }
-    }
-    append_units(result, modes, (copy.mapping.control & 1) != 0);
+    append_units(result, copy);
     result.variants.push_back(std::move(copy));
   }
   validate_links(input, result);

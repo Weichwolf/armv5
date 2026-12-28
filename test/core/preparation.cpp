@@ -355,7 +355,7 @@ void disjoint_code_aliases() {
   }
 }
 
-void aliases_and_transitions() {
+void aliases_and_transitions(std::uint32_t unit_bytes) {
   fixture::Program first;
   first.word(fixture::transfer(false, false, 1, 0, 0));
   first.word(fixture::data(13, false, 2, 0, true, 1));
@@ -403,7 +403,7 @@ void aliases_and_transitions() {
                                .layouts = layouts,
                                .transitions = transitions,
                                .interrupt_vectors = {}};
-  const auto native = armv5::Core::compile(image);
+  const auto native = armv5::Core::compile(image, {.callbacks = {}, .arm_unit_bytes = unit_bytes});
   armv5::Core core({.regions = regions, .generation = 0});
   core.reset(0x1000);
   auto registers = core.registers();
@@ -449,7 +449,8 @@ int main() {
     }
     callbacks_and_faults();
     disjoint_code_aliases();
-    aliases_and_transitions();
+    aliases_and_transitions(0);
+    aliases_and_transitions(4);
     consumer_binding();
     interrupts();
     call_returns();

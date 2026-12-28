@@ -156,6 +156,10 @@ struct CompileOptions {
   DoublewordAlignment doubleword_alignment = DoublewordAlignment::doubleword;
   // Enable prepared ARM polling grants through the optional Io certification.
   bool stable_polling = false;
+  // Exact ARM code can be split into aligned power-of-two byte ranges.
+  // One installation covers all the units. Zero keeps one unit per mode.
+  // Thumb BL halves always stay together in the same Thumb unit.
+  std::uint32_t arm_unit_bytes = 0;
 };
 
 struct PreparationReport {

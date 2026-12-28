@@ -281,8 +281,9 @@ struct Core::Impl {
     const auto mode = runtime.cpsr & mode_bits;
     const bool thumb = (runtime.cpsr & thumb_bit) != 0;
     const auto address = runtime.r[15];
-    if (declared_address(address, mode, thumb)) { return false; }
-    return std::ranges::any_of(pending_transitions(), [&](const CodeTransition &transition) {
+    const auto transfers = pending_transitions();
+    if (transfers.empty() || declared_address(address, mode, thumb)) { return false; }
+    return std::ranges::any_of(transfers, [&](const CodeTransition &transition) {
       const auto *destination = transition_destination(transition);
       return destination != nullptr && declared_address(*destination, address, mode, thumb);
     });
@@ -316,10 +317,10 @@ struct Core::Impl {
                                                       std::uint32_t returning_mode) {
     auto saved = take_interrupt_resume(returning_mode);
     const auto status = runtime.cpsr;
-    const auto local =
-        declared_address(runtime.r[15], status & mode_bits, (status & thumb_bit) != 0);
-    if (!local &&
-        std::ranges::any_of(pending_transitions(), [this](const CodeTransition &transition) {
+    const auto transfers = pending_transitions();
+    if (!transfers.empty() &&
+        !declared_address(runtime.r[15], status & mode_bits, (status & thumb_bit) != 0) &&
+        std::ranges::any_of(transfers, [this](const CodeTransition &transition) {
           return transition_matches(transition);
         })) {
       return detail::Signal::transfer;
@@ -374,7 +375,7 @@ struct Core::Impl {
     }
     // Validate the new state/target exactly as an ordinary interworking
     // branch does at a bound, without executing a destination instruction.
-    const auto entry = mode_entries[runtime.cpsr & (mode_bits | thumb_bit)];
+    const auto entry = current_entry();
     if (entry == nullptr) {
       runtime.signal = static_cast<std::uint32_t>(detail::Signal::unsupported);
       runtime.address = runtime.r[15];
@@ -418,6 +419,19 @@ struct Core::Impl {
       return next != detail::Signal::transfer && !continuation.transition_pending;
     }
     switch (signal) {
+      case detail::Signal::yielded_unit:
+        // A successful load of PC may have requested a yield. Check an
+        // unknown destination before yielding when a fetch is still due.
+        if (runtime.instructions >= runtime.instruction_bound ||
+            runtime.cycles >= runtime.cycle_bound ||
+            declared_address(runtime.r[15], runtime.cpsr & mode_bits, false)) {
+          runtime.signal = static_cast<std::uint32_t>(detail::Signal::yielded);
+          return false;
+        }
+        [[fallthrough]];
+      case detail::Signal::next_unit:
+        runtime.signal = static_cast<std::uint32_t>(detail::Signal::none);
+        return true;
       case detail::Signal::yielded_exchange: complete_yielded_exchange(); return false;
       case detail::Signal::yielded_exception_return:
         change_status(runtime.address);
@@ -1624,9 +1638,21 @@ struct Core::Impl {
     }
   }
 
-  bool invoke(detail::Entry entry) {
+  bool invoke() {
     const bool direct_mode =
         view_ready && ((runtime.cpsr & mode_bits) != detail::user_mode) == view_privileged;
+    if (!direct_mode && (runtime.system.mapping.control & 1) != 0) {
+      if (fetch_ready == 0) { qualify_fetches(); }
+      fetch_active =
+          (fetch_ready & ((runtime.cpsr & mode_bits) == detail::user_mode ? 1U : 2U)) != 0;
+    }
+    const auto entry = current_entry(fetch_active);
+    if (entry == nullptr) {
+      fetch_active = false;
+      runtime.signal = static_cast<std::uint32_t>(detail::Signal::unsupported);
+      runtime.address = runtime.r[15];
+      return false;
+    }
     if (direct_mode) {
       if (!escape.invoke(entry, runtime, binding->text_ranges, runtime.view_base)) {
         const auto fault = escape.fault();
@@ -1649,34 +1675,31 @@ struct Core::Impl {
         return false;
       }
     } else {
-      if ((runtime.system.mapping.control & 1) == 0) {
-        entry(&runtime);
-        return true;
-      }
-      if (fetch_ready == 0) { qualify_fetches(); }
-      fetch_active =
-          (fetch_ready & ((runtime.cpsr & mode_bits) == detail::user_mode ? 1U : 2U)) != 0;
-      if (fetch_active) { entry = verified_entries[runtime.cpsr & (mode_bits | thumb_bit)]; }
       entry(&runtime);
       fetch_active = false;
     }
     return true;
   }
 
-  [[nodiscard]] detail::Entry current_entry() const {
-    return (runtime.cpsr & jazelle_bit) == 0 ? mode_entries[runtime.cpsr & (mode_bits | thumb_bit)]
-                                             : nullptr;
+  [[nodiscard]] detail::Entry current_entry(bool verified = false) const {
+    if ((runtime.cpsr & jazelle_bit) != 0) { return nullptr; }
+    const auto mode = runtime.cpsr & (mode_bits | thumb_bit);
+    const auto fallback = (verified ? verified_entries : mode_entries)[mode];
+    const auto size = binding->image->options.arm_unit_bytes;
+    if (size == 0 || (mode & thumb_bit) != 0) { return fallback; }
+    const auto &parts = binding->image->variants[variant_index].arm_units;
+    const auto key = std::pair{mode, runtime.r[15] & ~(size - 1)};
+    const auto found = std::ranges::partition_point(
+        parts, [key](const detail::ArmUnit &unit) { return unit.key < key; });
+    // Every unit retains a checked missing-entry path, including fetch
+    // aborts. Reuse that path for a hole between populated address ranges.
+    if (found == parts.end() || found->key != key) { return fallback; }
+    return binding->entries[found->index + static_cast<unsigned>(verified)];
   }
 
   void execute_entries(std::uint32_t interrupt_watch) {
     do {
-      const auto entry = current_entry();
-      if (entry == nullptr) {
-        runtime.signal = static_cast<std::uint32_t>(detail::Signal::unsupported);
-        runtime.address = runtime.r[15];
-        break;
-      }
-      if (!invoke(entry)) { break; }
+      if (!invoke()) { break; }
       const bool resume = internal_event();
       if (revoked || !resume) { break; }
       // Status and exception returns leave native code before any
